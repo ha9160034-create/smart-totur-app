@@ -9,7 +9,9 @@
       "distribution": "internal",
       "env": {
         "EXPO_PUBLIC_API_URL": "https://smart-totur-app-production.up.railway.app",
-        "EXPO_PUBLIC_APP_API_KEY": "hassan-tutor-2026-key"
+        "EXPO_PUBLIC_APP_API_KEY": "hassan-tutor-2026-key",
+        "EXPO_PUBLIC_SUPABASE_URL": "https://xycfetyyytrnattjoqzv.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_cPPlHfJQ56bj8TS11fpUhw_296cKKcm"
       }
     },
     "preview": {
@@ -21,6 +23,8 @@
       "env": {
         "EXPO_PUBLIC_API_URL": "https://smart-totur-app-production.up.railway.app",
         "EXPO_PUBLIC_APP_API_KEY": "hassan-tutor-2026-key",
+        "EXPO_PUBLIC_SUPABASE_URL": "https://xycfetyyytrnattjoqzv.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_cPPlHfJQ56bj8TS11fpUhw_296cKKcm",
         "ORG_GRADLE_PROJECT_reactNativeArchitectures": "arm64-v8a,armeabi-v7a",
         "GRADLE_OPTS": "-Dorg.gradle.daemon=false -Dorg.gradle.parallel=false -Dorg.gradle.workers.max=2 -Dorg.gradle.jvmargs=-Xmx3072m"
       }
@@ -33,6 +37,8 @@
       "env": {
         "EXPO_PUBLIC_API_URL": "https://smart-totur-app-production.up.railway.app",
         "EXPO_PUBLIC_APP_API_KEY": "hassan-tutor-2026-key",
+        "EXPO_PUBLIC_SUPABASE_URL": "https://xycfetyyytrnattjoqzv.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_cPPlHfJQ56bj8TS11fpUhw_296cKKcm",
         "ORG_GRADLE_PROJECT_reactNativeArchitectures": "arm64-v8a,armeabi-v7a",
         "GRADLE_OPTS": "-Dorg.gradle.daemon=false -Dorg.gradle.parallel=false -Dorg.gradle.workers.max=2 -Dorg.gradle.jvmargs=-Xmx3072m"
       }

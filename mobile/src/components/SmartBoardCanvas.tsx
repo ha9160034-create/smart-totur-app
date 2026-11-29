@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Image,
   LayoutChangeEvent,
@@ -14,9 +22,12 @@ import {
   Canvas,
   Circle,
   Group,
+  Image as SkiaImage,
   Path,
   RoundedRect,
   Skia,
+  SkImage,
+  useImage,
 } from "@shopify/react-native-skia";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
@@ -2598,7 +2609,30 @@ const AnimatedCircleAnnotation: React.FC<{
 );
 
 // ---------------------------------------------------------------------------
-// 60fps Worklet-Safe Live Moving Pen-Nib Indicator (Pre-Sampled Trail Points)
+// Stage 17: Lawh Proportioned Tilted (+32°) Teacher-Pen Cursor Context
+// ---------------------------------------------------------------------------
+const PEN_CURSOR_SOURCE = require("../../assets/pen-cursor.png");
+const PEN_ASPECT_RATIO = 107 / 256; // Exact natural aspect ratio of tip-centered pen-cursor.png
+const PEN_BASE_TILT_DEG = 32; // +32° clockwise natural teacher handwriting tilt
+const PEN_BASE_TILT_RAD = (PEN_BASE_TILT_DEG * Math.PI) / 180;
+const PEN_WIGGLE_DEG = 2.2;
+const PEN_WIGGLE_RAD = (PEN_WIGGLE_DEG * Math.PI) / 180;
+const PEN_BOUNCE_PX = 1.2;
+
+interface PenCursorContextValue {
+  skiaPenImage: SkImage | null;
+  penHeight: number;
+  penWidth: number;
+}
+
+const PenCursorContext = createContext<PenCursorContextValue>({
+  skiaPenImage: null,
+  penHeight: 36,
+  penWidth: Math.round(36 * PEN_ASPECT_RATIO),
+});
+
+// ---------------------------------------------------------------------------
+// 60fps Worklet-Safe Live Moving Tilted Teacher-Pen Cursor (Pre-Sampled Trail)
 // ---------------------------------------------------------------------------
 const AnimatedPenNib: React.FC<{
   trail: ReadonlyArray<PenTrailPoint>;
@@ -2606,29 +2640,7 @@ const AnimatedPenNib: React.FC<{
   active: boolean;
   color?: string;
 }> = React.memo(({ trail, progress, active, color = "#2563EB" }) => {
-  const tipX = useDerivedValue(() => {
-    const n = trail.length;
-    if (!active || n === 0) return -100;
-    if (n === 1) return trail[0].x;
-    const p = Math.max(0, Math.min(1, progress.value));
-    const idxFloat = p * (n - 1);
-    const i0 = Math.floor(idxFloat);
-    const i1 = Math.min(n - 1, i0 + 1);
-    const frac = idxFloat - i0;
-    return trail[i0].x + (trail[i1].x - trail[i0].x) * frac;
-  }, [trail, active]);
-
-  const tipY = useDerivedValue(() => {
-    const n = trail.length;
-    if (!active || n === 0) return -100;
-    if (n === 1) return trail[0].y;
-    const p = Math.max(0, Math.min(1, progress.value));
-    const idxFloat = p * (n - 1);
-    const i0 = Math.floor(idxFloat);
-    const i1 = Math.min(n - 1, i0 + 1);
-    const frac = idxFloat - i0;
-    return trail[i0].y + (trail[i1].y - trail[i0].y) * frac;
-  }, [trail, active]);
+  const { skiaPenImage, penHeight, penWidth } = useContext(PenCursorContext);
 
   const nibOpacity = useDerivedValue(() => {
     if (!active || trail.length < 2) return 0;
@@ -2639,41 +2651,56 @@ const AnimatedPenNib: React.FC<{
     return Math.max(0, Math.min(1, Math.min(fadeIn, fadeOut)));
   }, [trail, active]);
 
-  const nibTransform = useDerivedValue(() => [
-    { translateX: tipX.value },
-    { translateY: tipY.value },
-  ]);
+  // Pivot strictly at bottom black writing tip (0, 0) with +32° tilt, ±2.2° wiggle, ±1.2px bounce
+  const penTransform = useDerivedValue(() => {
+    const n = trail.length;
+    if (!active || n === 0) {
+      return [{ translateX: -200 }, { translateY: -200 }];
+    }
+    const p = Math.max(0, Math.min(1, progress.value));
+    let x = trail[0].x;
+    let y = trail[0].y;
+    if (n > 1) {
+      const idxFloat = p * (n - 1);
+      const i0 = Math.floor(idxFloat);
+      const i1 = Math.min(n - 1, i0 + 1);
+      const frac = idxFloat - i0;
+      x = trail[i0].x + (trail[i1].x - trail[i0].x) * frac;
+      y = trail[i0].y + (trail[i1].y - trail[i0].y) * frac;
+    }
+    const wiggleRad = Math.sin(p * Math.PI * 16) * PEN_WIGGLE_RAD;
+    const bounceY = Math.sin(p * Math.PI * 24) * PEN_BOUNCE_PX;
+    return [
+      { translateX: x },
+      { translateY: y + bounceY },
+      { rotate: PEN_BASE_TILT_RAD + wiggleRad },
+    ];
+  }, [trail, active]);
 
   if (!active || trail.length < 2) {
     return null;
   }
 
   return (
-    <Group transform={nibTransform} opacity={nibOpacity}>
-      {/* Soft luminous indigo/blue aura under the live pen tip */}
-      <Circle cx={0} cy={0} r={11} color="rgba(59, 130, 246, 0.24)" />
-      {/* Slanted stylus barrel rising up-right from the nib */}
-      <Group transform={[{ rotate: -0.78 }]}>
-        <RoundedRect
-          x={2}
-          y={-3}
-          width={14}
-          height={6}
-          r={3}
-          color="#1E293B"
-        />
-        <RoundedRect
-          x={5}
-          y={-2}
-          width={8}
-          height={2}
-          r={1}
-          color="rgba(255, 255, 255, 0.45)"
-        />
-      </Group>
-      {/* Crisp active ink nib point */}
-      <Circle cx={0} cy={0} r={3.6} color={color} />
-      <Circle cx={0} cy={0} r={1.6} color="#FFFFFF" />
+    <Group transform={penTransform} opacity={nibOpacity}>
+      {skiaPenImage ? (
+        <>
+          <Circle cx={0} cy={0} r={3.2} color="rgba(37, 99, 235, 0.16)" />
+          <SkiaImage
+            image={skiaPenImage}
+            x={-penWidth / 2}
+            y={-penHeight}
+            width={penWidth}
+            height={penHeight}
+            fit="contain"
+          />
+        </>
+      ) : (
+        <>
+          <Circle cx={0} cy={0} r={7} color="rgba(59, 130, 246, 0.22)" />
+          <Circle cx={0} cy={0} r={3.2} color={color} />
+        </>
+      )}
     </Group>
   );
 });
@@ -3031,20 +3058,26 @@ const InkSweepReveal: React.FC<{
     delayMs = 0,
     children,
   }) => {
+    const { penHeight, penWidth } = useContext(PenCursorContext);
     const [measuredWidth, setMeasuredWidth] = useState(0);
     const widthSV = useSharedValue(0);
+    const heightSV = useSharedValue(22);
     const progressSV = useSharedValue(instantComplete ? 1 : 0);
     const prevResetKeyRef = useRef(resetKey);
 
     const handleMeasure = useCallback(
       (e: LayoutChangeEvent) => {
         const w = e.nativeEvent.layout.width;
+        const h = e.nativeEvent.layout.height;
+        if (h > 0 && Math.abs(h - heightSV.value) > 0.5) {
+          heightSV.value = h;
+        }
         if (w > 0 && Math.abs(w - widthSV.value) > 0.5) {
           widthSV.value = w;
           setMeasuredWidth(w);
         }
       },
-      [widthSV]
+      [widthSV, heightSV]
     );
 
     useEffect(() => {
@@ -3114,6 +3147,35 @@ const InkSweepReveal: React.FC<{
       };
     }, [isRtl]);
 
+    // Proportioned tilted (+32°) teacher pen tracking active RTL Arabic or LTR English/equation edge
+    const textPenAnimStyle = useAnimatedStyle(() => {
+      const p = progressSV.value;
+      const w = widthSV.value;
+      if (w <= 0 || p <= 0.015 || p >= 0.985) {
+        return {
+          opacity: 0,
+          transform: [{ translateX: -200 }, { translateY: -200 }],
+        };
+      }
+      const fadeIn = Math.min(1, (p - 0.015) / 0.08);
+      const fadeOut = Math.min(1, (0.985 - p) / 0.1);
+      const opacity = Math.max(0, Math.min(1, Math.min(fadeIn, fadeOut)));
+      const tipX = isRtl ? (1 - p) * w : p * w;
+      const baselineY = Math.min(24, Math.max(14, heightSV.value * 0.72));
+      const wiggleDeg = Math.sin(p * Math.PI * 14) * PEN_WIGGLE_DEG;
+      const bounceY = Math.sin(p * Math.PI * 22) * PEN_BOUNCE_PX;
+      return {
+        opacity,
+        // Pivot strictly around the exact bottom-center ballpoint tip
+        transform: [
+          { translateX: tipX },
+          { translateY: baselineY + bounceY },
+          { rotate: `${PEN_BASE_TILT_DEG + wiggleDeg}deg` },
+          { translateY: -penHeight / 2 },
+        ],
+      };
+    }, [isRtl, penHeight]);
+
     if (instantComplete) {
       return <View style={styles.inkSweepHost}>{children}</View>;
     }
@@ -3138,6 +3200,22 @@ const InkSweepReveal: React.FC<{
             {children}
           </Animated.View>
         </Animated.View>
+
+        <Animated.Image
+          source={PEN_CURSOR_SOURCE}
+          resizeMode="contain"
+          pointerEvents="none"
+          style={[
+            styles.textPenCursor,
+            {
+              width: penWidth,
+              height: penHeight,
+              left: -penWidth / 2,
+              top: -penHeight / 2,
+            },
+            textPenAnimStyle,
+          ]}
+        />
       </View>
     );
   }
@@ -3174,16 +3252,30 @@ const AnimatedDiagramNodeShape: React.FC<{
     instantComplete,
     resetKey,
   }) => {
-    const strokePath = useMemo(() => {
+    const strokeWithTrail = useMemo(() => {
       const rect = { x, y, width, height };
       if (kind === "container") {
-        return createRoughDashedRectPath(rect, 14, seed, 0.95);
+        return {
+          path: createRoughDashedRectPath(rect, 14, seed, 0.95),
+          trail: [] as PenTrailPoint[],
+        };
       }
       if (kind === "decision") {
-        return createRoughDiamondPath(rect, seed, 0.95);
+        const cx = x + width / 2;
+        const cy = y + height / 2;
+        return {
+          path: createRoughDiamondPath(rect, seed, 0.95),
+          trail: [
+            { x: cx, y },
+            { x: x + width, y: cy },
+            { x: cx, y: y + height },
+            { x, y: cy },
+            { x: cx, y },
+          ] as PenTrailPoint[],
+        };
       }
       const radius = kind === "pill" ? Math.min(height / 2, 24) : 12;
-      return createRoughRectPath(rect, radius, seed, 0.92);
+      return createRoughRectWithTrail(rect, radius, seed, 0.92);
     }, [x, y, width, height, kind, seed]);
 
     const stencilPaths = useMemo(() => {
@@ -3304,7 +3396,7 @@ const AnimatedDiagramNodeShape: React.FC<{
           </>
         )}
         <Path
-          path={strokePath}
+          path={strokeWithTrail.path}
           style="stroke"
           strokeWidth={kind === "container" ? 1.75 : 1.9}
           strokeCap="round"
@@ -3313,6 +3405,14 @@ const AnimatedDiagramNodeShape: React.FC<{
           start={0}
           end={instantComplete ? 1 : strokeProgress}
         />
+        {!instantComplete && triggered && strokeWithTrail.trail.length >= 2 && (
+          <AnimatedPenNib
+            trail={strokeWithTrail.trail}
+            progress={strokeProgress}
+            active={triggered && !instantComplete}
+            color={strokeColor}
+          />
+        )}
       </>
     );
   }
@@ -3365,6 +3465,25 @@ const AnimatedDiagramEdgeArrow: React.FC<{
       [fromX, fromY, fromW, fromH, toX, toY, toW, toH, curveOffset, dashed, seed]
     );
 
+    const arrowTrail = useMemo<PenTrailPoint[]>(() => {
+      const geom = computeSmartDiagramArrowGeometry(
+        { x: fromX, y: fromY, width: fromW, height: fromH },
+        { x: toX, y: toY, width: toW, height: toH },
+        curveOffset
+      );
+      const pts: PenTrailPoint[] = [];
+      const steps = 10;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const omt = 1 - t;
+        pts.push({
+          x: omt * omt * geom.startX + 2 * omt * t * geom.ctrlX + t * t * geom.endX,
+          y: omt * omt * geom.startY + 2 * omt * t * geom.ctrlY + t * t * geom.endY,
+        });
+      }
+      return pts;
+    }, [fromX, fromY, fromW, fromH, toX, toY, toW, toH, curveOffset]);
+
     const arrowProgress = useSharedValue(instantComplete ? 1 : 0);
     const prevResetKeyRef = useRef(resetKey);
 
@@ -3394,16 +3513,26 @@ const AnimatedDiagramEdgeArrow: React.FC<{
     }, [resetKey, triggered, instantComplete, arrowProgress]);
 
     return (
-      <Path
-        path={arrowPath}
-        style="stroke"
-        strokeWidth={2.05}
-        strokeCap="round"
-        strokeJoin="round"
-        color={strokeColor}
-        start={0}
-        end={instantComplete ? 1 : arrowProgress}
-      />
+      <>
+        <Path
+          path={arrowPath}
+          style="stroke"
+          strokeWidth={2.05}
+          strokeCap="round"
+          strokeJoin="round"
+          color={strokeColor}
+          start={0}
+          end={instantComplete ? 1 : arrowProgress}
+        />
+        {!instantComplete && triggered && arrowTrail.length >= 2 && (
+          <AnimatedPenNib
+            trail={arrowTrail}
+            progress={arrowProgress}
+            active={triggered && !instantComplete}
+            color={strokeColor}
+          />
+        )}
+      </>
     );
   }
 );
@@ -5086,6 +5215,7 @@ const CodeBlockView: React.FC<{
   showCursor: boolean;
   isCompact: boolean;
 }> = ({ action, revealRatio, showCursor, isCompact }) => {
+  const { penHeight, penWidth } = useContext(PenCursorContext);
   const rawCode = action.code || action.text || "";
   const normalized = normalizeCodeText(rawCode);
   const fullLines = normalized ? normalized.split("\n") : ["# (no code provided)"];
@@ -5196,10 +5326,28 @@ const CodeBlockView: React.FC<{
                     {span.text}
                   </Text>
                 ))}
-                {row.isTypingTip && (
-                  <Text style={styles.codePenCursor}>▍</Text>
-                )}
               </Text>
+              {row.isTypingTip && (
+                <Image
+                  source={PEN_CURSOR_SOURCE}
+                  resizeMode="contain"
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    left:
+                      (isCompact ? 26 : 36) +
+                      Math.min(220, row.text.length * (isCompact ? 6.8 : 7.3)) -
+                      penWidth / 2,
+                    top: 14 - penHeight / 2,
+                    width: penWidth,
+                    height: penHeight,
+                    transform: [
+                      { rotate: `${PEN_BASE_TILT_DEG}deg` },
+                      { translateY: -penHeight / 2 },
+                    ],
+                  }}
+                />
+              )}
             </View>
           );
         })}
@@ -5693,6 +5841,16 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
   const safeSteps = useMemo(() => (Array.isArray(steps) ? steps : []), [steps]);
   const safeIndex = Math.max(0, Math.min(currentStepIndex, safeSteps.length - 1));
   const currentStep = safeSteps[safeIndex];
+
+  // Stage 17: Load pen-cursor.png once on GPU & scale proportionally to screen width (32-40px)
+  const skiaPenImage = useImage(PEN_CURSOR_SOURCE);
+  const penCursorCtx = useMemo<PenCursorContextValue>(() => {
+    const penHeight = Math.round(
+      Math.min(40, Math.max(32, viewportWidth * 0.092))
+    );
+    const penWidth = Math.max(14, Math.round(penHeight * PEN_ASPECT_RATIO));
+    return { skiaPenImage, penHeight, penWidth };
+  }, [skiaPenImage, viewportWidth]);
 
   // Snappy decoupled marker stroke animations (fixed 400ms-650ms durations on UI thread)
   // so borders, underlines, table grids, and arrows never drag across a 10s-14s step!
@@ -6255,6 +6413,7 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
   );
 
   return (
+    <PenCursorContext.Provider value={penCursorCtx}>
     <View style={styles.whiteboardRoot} onLayout={handleLayout}>
       <GestureDetector gesture={composedGesture}>
         <Animated.View style={[styles.gestureStage, viewportTransformStyle]}>
@@ -6513,6 +6672,7 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
         </Pressable>
       </Animated.View>
     </View>
+    </PenCursorContext.Provider>
   );
 };
 
@@ -6875,7 +7035,12 @@ const styles = StyleSheet.create({
   },
   inkSweepHost: {
     width: "100%",
-    overflow: "hidden",
+    overflow: "visible",
+    position: "relative",
+  },
+  textPenCursor: {
+    position: "absolute",
+    zIndex: 20,
   },
   inkSweepMask: {
     overflow: "hidden",

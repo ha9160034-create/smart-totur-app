@@ -28,8 +28,18 @@ import {
   useAudioPlayer,
   useAudioPlayerStatus,
 } from "expo-audio";
+import type { Session } from "@supabase/supabase-js";
+import { AuthModal } from "./src/components/AuthModal";
 import { CircularWheelPagePicker } from "./src/components/CircularWheelPagePicker";
 import { SmartBoardCanvas } from "./src/components/SmartBoardCanvas";
+import {
+  getLocalGuestCredits,
+  getOrCreateGuestId,
+  MAX_DAILY_USER_CREDITS,
+  MAX_GUEST_CREDITS,
+  setLocalGuestCredits,
+  supabase,
+} from "./src/lib/supabase";
 import { extractLocalPdfPageCount } from "./src/utils/pdfPageCount";
 import type {
   ExplainSlideResponse,
@@ -71,6 +81,81 @@ interface ExplainSlideWithAudioResponse extends ExplainSlideResponse {
   step_audio?: StepAudioPayload[];
   cached?: boolean;
   lecture_id?: string | null;
+  remaining_credits?: number | null;
+}
+
+interface MeResponse {
+  authenticated: boolean;
+  user_id?: string | null;
+  email?: string | null;
+  remaining_credits: number;
+  max_credits: number;
+  credits_reset_at?: string | null;
+}
+
+interface RequestAuthHeaders {
+  accessToken?: string | null;
+  guestId?: string | null;
+}
+
+class ApiRequestError extends Error {
+  status: number;
+  code?: string;
+  remainingCredits?: number;
+
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    remainingCredits?: number
+  ) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+    this.code = code;
+    this.remainingCredits = remainingCredits;
+  }
+}
+
+function parseApiError(httpStatus: number, payload: unknown): ApiRequestError {
+  if (typeof payload === "object" && payload !== null && "detail" in payload) {
+    const rawDetail = (payload as { detail: unknown }).detail;
+    if (typeof rawDetail === "string") {
+      return new ApiRequestError(rawDetail, httpStatus);
+    }
+    if (typeof rawDetail === "object" && rawDetail !== null) {
+      const obj = rawDetail as {
+        code?: unknown;
+        detail?: unknown;
+        remaining_credits?: unknown;
+      };
+      const msg =
+        typeof obj.detail === "string"
+          ? obj.detail
+          : `Server error (HTTP ${httpStatus})`;
+      const code = typeof obj.code === "string" ? obj.code : undefined;
+      const rem =
+        typeof obj.remaining_credits === "number"
+          ? obj.remaining_credits
+          : undefined;
+      return new ApiRequestError(msg, httpStatus, code, rem);
+    }
+  }
+  return new ApiRequestError(`Server error (HTTP ${httpStatus})`, httpStatus);
+}
+
+function applyAuthHeadersToXhr(
+  xhr: XMLHttpRequest,
+  authHeaders?: RequestAuthHeaders
+): void {
+  if (APP_API_KEY) {
+    xhr.setRequestHeader("X-App-Key", APP_API_KEY);
+  }
+  if (authHeaders?.accessToken) {
+    xhr.setRequestHeader("Authorization", `Bearer ${authHeaders.accessToken}`);
+  } else if (authHeaders?.guestId) {
+    xhr.setRequestHeader("X-Guest-Id", authHeaders.guestId);
+  }
 }
 
 interface CachedPageSummary {
@@ -119,16 +204,15 @@ function formatBidiArabicCaption(text: string): string {
 
 function requestJson<T>(
   url: string,
-  timeoutMs: number = REQUEST_TIMEOUT_MS
+  timeoutMs: number = REQUEST_TIMEOUT_MS,
+  authHeaders?: RequestAuthHeaders
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("GET", url);
     xhr.timeout = timeoutMs;
     xhr.setRequestHeader("Accept", "application/json");
-    if (APP_API_KEY) {
-      xhr.setRequestHeader("X-App-Key", APP_API_KEY);
-    }
+    applyAuthHeadersToXhr(xhr, authHeaders);
 
     xhr.onload = () => {
       const rawText = xhr.responseText ?? "";
@@ -137,8 +221,9 @@ function requestJson<T>(
         payload = JSON.parse(rawText);
       } catch {
         reject(
-          new Error(
-            `Unexpected non-JSON response (HTTP ${xhr.status}): ${rawText.slice(0, 140)}`
+          new ApiRequestError(
+            `Unexpected non-JSON response (HTTP ${xhr.status}): ${rawText.slice(0, 140)}`,
+            xhr.status
           )
         );
         return;
@@ -149,14 +234,7 @@ function requestJson<T>(
         return;
       }
 
-      const detail =
-        typeof payload === "object" &&
-          payload !== null &&
-          "detail" in payload &&
-          typeof (payload as { detail: unknown }).detail === "string"
-          ? (payload as { detail: string }).detail
-          : `Server error (HTTP ${xhr.status})`;
-      reject(new Error(detail));
+      reject(parseApiError(xhr.status, payload));
     };
 
     xhr.onerror = () => {
@@ -186,7 +264,8 @@ function requestJson<T>(
 function postJson<T>(
   url: string,
   body: Record<string, unknown>,
-  timeoutMs: number = REQUEST_TIMEOUT_MS
+  timeoutMs: number = REQUEST_TIMEOUT_MS,
+  authHeaders?: RequestAuthHeaders
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -194,9 +273,7 @@ function postJson<T>(
     xhr.timeout = timeoutMs;
     xhr.setRequestHeader("Accept", "application/json");
     xhr.setRequestHeader("Content-Type", "application/json");
-    if (APP_API_KEY) {
-      xhr.setRequestHeader("X-App-Key", APP_API_KEY);
-    }
+    applyAuthHeadersToXhr(xhr, authHeaders);
 
     xhr.onload = () => {
       const rawText = xhr.responseText ?? "";
@@ -205,8 +282,9 @@ function postJson<T>(
         payload = JSON.parse(rawText);
       } catch {
         reject(
-          new Error(
-            `Unexpected non-JSON response (HTTP ${xhr.status}): ${rawText.slice(0, 140)}`
+          new ApiRequestError(
+            `Unexpected non-JSON response (HTTP ${xhr.status}): ${rawText.slice(0, 140)}`,
+            xhr.status
           )
         );
         return;
@@ -217,14 +295,7 @@ function postJson<T>(
         return;
       }
 
-      const detail =
-        typeof payload === "object" &&
-          payload !== null &&
-          "detail" in payload &&
-          typeof (payload as { detail: unknown }).detail === "string"
-          ? (payload as { detail: string }).detail
-          : `Server error (HTTP ${xhr.status})`;
-      reject(new Error(detail));
+      reject(parseApiError(xhr.status, payload));
     };
 
     xhr.onerror = () => {
@@ -267,7 +338,10 @@ interface PdfInfoResponse {
  * Lightweight native XMLHttpRequest upload to POST /api/pdf-info (<20ms PyMuPDF check)
  * returning authoritative total_pages even for PDF 1.5+ compressed object streams.
  */
-function uploadPdfForInfo(asset: PickedPdf): Promise<PdfInfoResponse | null> {
+function uploadPdfForInfo(
+  asset: PickedPdf,
+  authHeaders?: RequestAuthHeaders
+): Promise<{ info: PdfInfoResponse | null; authError?: ApiRequestError }> {
   return new Promise((resolve) => {
     try {
       const formData = new FormData();
@@ -281,30 +355,36 @@ function uploadPdfForInfo(asset: PickedPdf): Promise<PdfInfoResponse | null> {
       xhr.open("POST", `${API_BASE_URL}/api/pdf-info`);
       xhr.timeout = 18_000;
       xhr.setRequestHeader("Accept", "application/json");
-      if (APP_API_KEY) {
-        xhr.setRequestHeader("X-App-Key", APP_API_KEY);
-      }
+      applyAuthHeadersToXhr(xhr, authHeaders);
 
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) {
           try {
             const parsed = JSON.parse(xhr.responseText ?? "") as PdfInfoResponse;
             if (parsed && typeof parsed.total_pages === "number" && parsed.total_pages >= 1) {
-              resolve(parsed);
+              resolve({ info: parsed });
               return;
             }
           } catch {
             // Fall through to null
           }
+        } else if (xhr.status === 401 || xhr.status === 402) {
+          try {
+            const errPayload = JSON.parse(xhr.responseText ?? "");
+            resolve({ info: null, authError: parseApiError(xhr.status, errPayload) });
+            return;
+          } catch {
+            // Ignore malformed error
+          }
         }
-        resolve(null);
+        resolve({ info: null });
       };
-      xhr.onerror = () => resolve(null);
-      xhr.ontimeout = () => resolve(null);
-      xhr.onabort = () => resolve(null);
+      xhr.onerror = () => resolve({ info: null });
+      xhr.ontimeout = () => resolve({ info: null });
+      xhr.onabort = () => resolve({ info: null });
       xhr.send(formData);
     } catch {
-      resolve(null);
+      resolve({ info: null });
     }
   });
 }
@@ -347,6 +427,16 @@ function TutorWorkspace() {
   const [recentError, setRecentError] = useState<string | null>(null);
   const [recentLectures, setRecentLectures] = useState<LectureSummary[]>([]);
   const [supabaseConfigured, setSupabaseConfigured] = useState<boolean>(true);
+
+  // Stage 18: Supabase Cloud Auth, Daily Credits (15), & Guest Trial Mode (3)
+  const [authSession, setAuthSession] = useState<Session | null>(null);
+  const [remainingCredits, setRemainingCredits] = useState<number>(MAX_GUEST_CREDITS);
+  const [maxCredits, setMaxCredits] = useState<number>(MAX_GUEST_CREDITS);
+  const [authModalVisible, setAuthModalVisible] = useState<boolean>(false);
+  const [authPromptReason, setAuthPromptReason] = useState<string | null>(null);
+  const [authCanDismiss, setAuthCanDismiss] = useState<boolean>(false);
+  const guestIdRef = useRef<string>("");
+  const authTokenRef = useRef<string | null>(null);
 
   // Unified Bottom Chat Dock State (Free Q&A + Slide Q&A + Explain)
   const [chatInput, setChatInput] = useState<string>("");
@@ -448,6 +538,149 @@ function TutorWorkspace() {
       // Non-fatal if audio mode configuration is restricted
     });
   }, []);
+
+  const getAuthHeaders = (): RequestAuthHeaders => ({
+    accessToken: authTokenRef.current,
+    guestId: guestIdRef.current || null,
+  });
+
+  const applyCreditsFromResponse = (nextRemaining?: number | null) => {
+    if (typeof nextRemaining !== "number" || !Number.isFinite(nextRemaining)) {
+      return;
+    }
+    const clamped = Math.max(0, Math.floor(nextRemaining));
+    setRemainingCredits(clamped);
+    if (!authTokenRef.current) {
+      void setLocalGuestCredits(clamped);
+    }
+  };
+
+  const syncAccountFromServer = async (accessToken: string | null) => {
+    try {
+      const me = await requestJson<MeResponse>(
+        `${API_BASE_URL}/api/me`,
+        12_000,
+        { accessToken, guestId: guestIdRef.current || null }
+      );
+      setRemainingCredits(me.remaining_credits);
+      setMaxCredits(me.max_credits);
+      if (!me.authenticated) {
+        void setLocalGuestCredits(me.remaining_credits);
+      }
+    } catch {
+      // Non-fatal if offline or backend not yet redeployed
+    }
+  };
+
+  const handleApiError = (err: unknown, fallbackMessage: string) => {
+    if (err instanceof ApiRequestError) {
+      if (typeof err.remainingCredits === "number") {
+        applyCreditsFromResponse(err.remainingCredits);
+      }
+      if (err.code === "AUTH_REQUIRED") {
+        setRemainingCredits(0);
+        void setLocalGuestCredits(0);
+        setAuthPromptReason(err.message);
+        setAuthCanDismiss(false);
+        setAuthModalVisible(true);
+        return;
+      }
+      if (err.code === "INVALID_TOKEN") {
+        authTokenRef.current = null;
+        setAuthSession(null);
+        void supabase.auth.signOut().catch(() => {});
+        setAuthPromptReason(err.message);
+        setAuthCanDismiss(true);
+        setAuthModalVisible(true);
+        return;
+      }
+    }
+    setError(err instanceof Error ? err.message : fallbackMessage);
+  };
+
+  // Stage 18: Restore persistent SecureStore Supabase session & sync daily/guest credits
+  useEffect(() => {
+    let mounted = true;
+    const bootstrapAuth = async () => {
+      const gid = await getOrCreateGuestId();
+      guestIdRef.current = gid;
+      const localGuest = await getLocalGuestCredits();
+
+      const { data } = await supabase.auth.getSession();
+      if (!mounted) return;
+
+      const sess = data.session ?? null;
+      authTokenRef.current = sess?.access_token ?? null;
+      setAuthSession(sess);
+
+      if (sess) {
+        setMaxCredits(MAX_DAILY_USER_CREDITS);
+        setRemainingCredits(MAX_DAILY_USER_CREDITS);
+        setAuthModalVisible(false);
+        void syncAccountFromServer(sess.access_token);
+      } else {
+        setMaxCredits(MAX_GUEST_CREDITS);
+        setRemainingCredits(localGuest);
+        setAuthCanDismiss(localGuest > 0);
+        setAuthModalVisible(true);
+        void syncAccountFromServer(null);
+      }
+    };
+
+    void bootstrapAuth();
+
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!mounted) return;
+      authTokenRef.current = nextSession?.access_token ?? null;
+      setAuthSession(nextSession ?? null);
+      if (nextSession) {
+        setMaxCredits(MAX_DAILY_USER_CREDITS);
+        setAuthPromptReason(null);
+        setAuthModalVisible(false);
+        void syncAccountFromServer(nextSession.access_token);
+      } else {
+        setMaxCredits(MAX_GUEST_CREDITS);
+        void getLocalGuestCredits().then((localRem) => {
+          if (mounted) setRemainingCredits(localRem);
+        });
+        void syncAccountFromServer(null);
+      }
+    });
+
+    return () => {
+      mounted = false;
+      sub.subscription.unsubscribe();
+    };
+  }, []);
+
+  const handleOpenAuthModal = (reason: string | null = null, dismissible = true) => {
+    setOptionsMenuOpen(false);
+    setPageWheelOpen(false);
+    setAuthPromptReason(reason);
+    setAuthCanDismiss(dismissible);
+    setAuthModalVisible(true);
+  };
+
+  const handleSignOut = async () => {
+    setOptionsMenuOpen(false);
+    setPageWheelOpen(false);
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      // Ignore network sign-out errors
+    }
+    authTokenRef.current = null;
+    setAuthSession(null);
+    setRecentLectures([]);
+    setActiveLectureMeta(null);
+    handleClearBoard();
+    const localGuest = await getLocalGuestCredits();
+    setMaxCredits(MAX_GUEST_CREDITS);
+    setRemainingCredits(localGuest);
+    setAuthPromptReason(null);
+    setAuthCanDismiss(localGuest > 0);
+    setAuthModalVisible(true);
+  };
 
   // Load and play the pre-cached MP3 URI synchronously whenever stepIndex or result changes
   useEffect(() => {
@@ -687,8 +920,12 @@ function TutorWorkspace() {
         }
       });
 
-      void uploadPdfForInfo(nextPdf).then((info) => {
+      void uploadPdfForInfo(nextPdf, getAuthHeaders()).then(({ info, authError }) => {
         if (pickSeq !== pdfPickSeqRef.current) return;
+        if (authError) {
+          handleApiError(authError, authError.message);
+          return;
+        }
         if (info && info.total_pages >= 1) {
           resolvedByServer = true;
           setTotalPages(info.total_pages);
@@ -779,6 +1016,7 @@ function TutorWorkspace() {
       setTotalPages(stampedInitialData.total_pages);
       setSelectedPage(stampedInitialData.page_number);
     }
+    applyCreditsFromResponse(stampedInitialData.remaining_credits);
 
     shouldAutoPlayRef.current = true;
     advancedFromStepRef.current = 0;
@@ -819,7 +1057,8 @@ function TutorWorkspace() {
           search_sources: freeSearchEnabled,
           history: [],
         },
-        REQUEST_TIMEOUT_MS
+        REQUEST_TIMEOUT_MS,
+        getAuthHeaders()
       );
 
       if (!data.plan?.steps?.length) {
@@ -838,9 +1077,7 @@ function TutorWorkspace() {
       setChatInput("");
       await activateSlideResponse(data);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to answer question."
-      );
+      handleApiError(err, "Failed to answer question.");
     } finally {
       setLoading(false);
     }
@@ -883,7 +1120,8 @@ function TutorWorkspace() {
             search_sources: freeSearchEnabled,
             history: freeHistoryRef.current,
           },
-          REQUEST_TIMEOUT_MS
+          REQUEST_TIMEOUT_MS,
+          getAuthHeaders()
         );
       } else {
         const contextLines = [
@@ -903,7 +1141,8 @@ function TutorWorkspace() {
             board_mode: boardMode,
             current_plan_context: currentPlanContext,
           },
-          REQUEST_TIMEOUT_MS
+          REQUEST_TIMEOUT_MS,
+          getAuthHeaders()
         );
       }
 
@@ -982,12 +1221,11 @@ function TutorWorkspace() {
           ],
         };
       });
+      applyCreditsFromResponse(qaData.remaining_credits);
       setStepAudioUris((prev) => [...prev, ...newCachedUris]);
       setStepIndex(startIndex);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to answer question."
-      );
+      handleApiError(err, "Failed to answer question.");
     } finally {
       setAskLoading(false);
     }
@@ -999,7 +1237,8 @@ function TutorWorkspace() {
     try {
       const payload = await requestJson<RecentLecturesResponse>(
         `${API_BASE_URL}/api/lectures`,
-        REQUEST_TIMEOUT_MS
+        REQUEST_TIMEOUT_MS,
+        getAuthHeaders()
       );
       setRecentLectures(payload.lectures ?? []);
       setSupabaseConfigured(payload.supabase_configured ?? false);
@@ -1063,13 +1302,12 @@ function TutorWorkspace() {
         `&use_deep_model=${String(cachedPage.use_deep_model)}`;
       const data = await requestJson<ExplainSlideWithAudioResponse>(
         url,
-        REQUEST_TIMEOUT_MS
+        REQUEST_TIMEOUT_MS,
+        getAuthHeaders()
       );
       await activateSlideResponse(data);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load cached lecture page."
-      );
+      handleApiError(err, "Failed to load cached lecture page.");
     } finally {
       setLoading(false);
     }
@@ -1125,9 +1363,7 @@ function TutorWorkspace() {
           xhr.timeout = REQUEST_TIMEOUT_MS;
           // IMPORTANT: Do NOT set Content-Type manually; XHR must generate the multipart boundary
           xhr.setRequestHeader("Accept", "application/json");
-          if (APP_API_KEY) {
-            xhr.setRequestHeader("X-App-Key", APP_API_KEY);
-          }
+          applyAuthHeadersToXhr(xhr, getAuthHeaders());
 
           xhr.onload = () => {
             const rawText = xhr.responseText ?? "";
@@ -1136,8 +1372,9 @@ function TutorWorkspace() {
               payload = JSON.parse(rawText);
             } catch {
               reject(
-                new Error(
-                  `Unexpected non-JSON response (HTTP ${xhr.status}): ${rawText.slice(0, 140)}`
+                new ApiRequestError(
+                  `Unexpected non-JSON response (HTTP ${xhr.status}): ${rawText.slice(0, 140)}`,
+                  xhr.status
                 )
               );
               return;
@@ -1148,14 +1385,7 @@ function TutorWorkspace() {
               return;
             }
 
-            const detail =
-              typeof payload === "object" &&
-                payload !== null &&
-                "detail" in payload &&
-                typeof (payload as { detail: unknown }).detail === "string"
-                ? (payload as { detail: string }).detail
-                : `Server error (HTTP ${xhr.status})`;
-            reject(new Error(detail));
+            reject(parseApiError(xhr.status, payload));
           };
 
           xhr.onerror = () => {
@@ -1185,7 +1415,7 @@ function TutorWorkspace() {
       const activated = await activateSlideResponse(data);
       return activated;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Network request failed.");
+      handleApiError(err, "Network request failed.");
       return null;
     } finally {
       setLoading(false);
@@ -1286,14 +1516,13 @@ function TutorWorkspace() {
               board_mode: boardMode,
               current_plan_context: `Lecture: ${activeLectureMeta.title}, Page ${selectedPage}`,
             },
-            REQUEST_TIMEOUT_MS
+            REQUEST_TIMEOUT_MS,
+            getAuthHeaders()
           );
           setChatInput("");
           await activateSlideResponse(qaData);
         } catch (err) {
-          setError(
-            err instanceof Error ? err.message : "Failed to answer question."
-          );
+          handleApiError(err, "Failed to answer question.");
         } finally {
           setAskLoading(false);
         }
@@ -1387,24 +1616,57 @@ function TutorWorkspace() {
             <Text style={styles.headerPillText}>Recent</Text>
           </Pressable>
 
-          {/* Top-Right: Single Sleek Options ▾ Pill */}
-          <Pressable
-            style={[
-              styles.headerPillBtn,
-              optionsMenuOpen && styles.headerPillBtnActive,
-            ]}
-            onPress={() => {
-              setPageWheelOpen(false);
-              setOptionsMenuOpen((v) => !v);
-            }}
-            accessibilityLabel="Open board options"
-          >
-            <Text style={styles.headerPillIcon}>☰</Text>
-            <Text style={styles.headerPillText}>Options</Text>
-            <Text style={styles.headerPillChevron}>
-              {optionsMenuOpen ? "▴" : "▾"}
-            </Text>
-          </Pressable>
+          {/* Top-Right: Credits / Account Badge + Options ▾ Pill */}
+          <View style={styles.topRightCluster}>
+            <Pressable
+              style={[
+                styles.creditsBadgePill,
+                !authSession && styles.creditsBadgePillGuest,
+              ]}
+              onPress={() => {
+                if (authSession) {
+                  setPageWheelOpen(false);
+                  setOptionsMenuOpen((v) => !v);
+                } else {
+                  handleOpenAuthModal(null, remainingCredits > 0);
+                }
+              }}
+              accessibilityLabel={
+                authSession
+                  ? `${remainingCredits} daily credits remaining`
+                  : `Guest mode, ${remainingCredits} trial credits remaining, tap to sign in`
+              }
+            >
+              <Text
+                style={[
+                  styles.creditsBadgeText,
+                  !authSession && styles.creditsBadgeTextGuest,
+                ]}
+              >
+                {authSession
+                  ? `⚡ ${remainingCredits}`
+                  : `زائر • ${remainingCredits}⚡`}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              style={[
+                styles.headerPillBtn,
+                optionsMenuOpen && styles.headerPillBtnActive,
+              ]}
+              onPress={() => {
+                setPageWheelOpen(false);
+                setOptionsMenuOpen((v) => !v);
+              }}
+              accessibilityLabel="Open board options"
+            >
+              <Text style={styles.headerPillIcon}>☰</Text>
+              <Text style={styles.headerPillText}>Options</Text>
+              <Text style={styles.headerPillChevron}>
+                {optionsMenuOpen ? "▴" : "▾"}
+              </Text>
+            </Pressable>
+          </View>
         </View>
       </View>
 
@@ -1423,6 +1685,51 @@ function TutorWorkspace() {
             style={[styles.optionsAnchorWrap, { top: insets.top + 54 }]}
           >
             <View style={styles.optionsPopoverCard}>
+              {/* Account & Credits Header Section */}
+              <View style={styles.accountPopoverBox}>
+                {authSession ? (
+                  <>
+                    <View style={styles.accountInfoCol}>
+                      <Text
+                        style={styles.accountEmailText}
+                        numberOfLines={1}
+                        ellipsizeMode="middle"
+                      >
+                        {authSession.user.email ?? "Signed In"}
+                      </Text>
+                      <Text style={styles.accountCreditsSub}>
+                        ⚡ {remainingCredits} / {maxCredits} daily credits
+                      </Text>
+                    </View>
+                    <Pressable
+                      style={styles.signOutPillBtn}
+                      onPress={() => void handleSignOut()}
+                      accessibilityLabel="Sign out"
+                    >
+                      <Text style={styles.signOutPillText}>Sign Out</Text>
+                    </Pressable>
+                  </>
+                ) : (
+                  <>
+                    <View style={styles.accountInfoCol}>
+                      <Text style={styles.accountEmailText}>وضع الزائر • Guest</Text>
+                      <Text style={styles.accountCreditsSub}>
+                        ⚡ {remainingCredits} / {maxCredits} trial credits left
+                      </Text>
+                    </View>
+                    <Pressable
+                      style={styles.signInPillBtn}
+                      onPress={() => handleOpenAuthModal(null, remainingCredits > 0)}
+                      accessibilityLabel="Sign in or create account"
+                    >
+                      <Text style={styles.signInPillText}>Sign In</Text>
+                    </Pressable>
+                  </>
+                )}
+              </View>
+
+              <View style={styles.optionsDivider} />
+
               {/* Row 1: Board Mode (AUTO | WB | PDF, locked to WB when no PDF loaded) */}
               <View style={styles.optionsRow}>
                 <View style={styles.optionsLabelCol}>
@@ -1775,6 +2082,25 @@ function TutorWorkspace() {
       />
 
       {/* ================================================================= */}
+      {/* LAYER 4: Supabase Auth & Guest Trial Modal (Warm Paper #FAF8F5)   */}
+      {/* ================================================================= */}
+      <AuthModal
+        visible={authModalVisible}
+        promptReason={authPromptReason}
+        guestCreditsRemaining={authSession ? MAX_GUEST_CREDITS : remainingCredits}
+        canDismiss={authCanDismiss}
+        onContinueAsGuest={() => {
+          setAuthPromptReason(null);
+          setAuthModalVisible(false);
+        }}
+        onAuthSuccess={() => {
+          setAuthPromptReason(null);
+          setAuthModalVisible(false);
+        }}
+        onClose={() => setAuthModalVisible(false)}
+      />
+
+      {/* ================================================================= */}
       {/* Recent Lectures Slide-Up Modal Drawer (Stage 5 Supabase Cache)    */}
       {/* ================================================================= */}
       <Modal
@@ -1918,6 +2244,85 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+  },
+  topRightCluster: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  creditsBadgePill: {
+    backgroundColor: "#EFF6FF",
+    borderWidth: 1,
+    borderColor: "#BFDBFE",
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    shadowColor: "#0F172A",
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 3,
+  },
+  creditsBadgePillGuest: {
+    backgroundColor: "#FFFBEB",
+    borderColor: "#FDE68A",
+  },
+  creditsBadgeText: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: "#1D4ED8",
+    includeFontPadding: false,
+  },
+  creditsBadgeTextGuest: {
+    color: "#B45309",
+  },
+  accountPopoverBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  accountInfoCol: {
+    flex: 1,
+    gap: 2,
+  },
+  accountEmailText: {
+    fontSize: 12.5,
+    fontWeight: "800",
+    color: "#0F172A",
+    includeFontPadding: false,
+  },
+  accountCreditsSub: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: "#2563EB",
+    includeFontPadding: false,
+  },
+  signInPillBtn: {
+    backgroundColor: "#2563EB",
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+  },
+  signInPillText: {
+    fontSize: 11.5,
+    fontWeight: "800",
+    color: "#FFFFFF",
+    includeFontPadding: false,
+  },
+  signOutPillBtn: {
+    backgroundColor: "#F1F5F9",
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  signOutPillText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#475569",
+    includeFontPadding: false,
   },
   headerPillBtn: {
     flexDirection: "row",

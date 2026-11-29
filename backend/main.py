@@ -7,6 +7,7 @@ import os
 import re
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any, Literal, Optional
 from urllib.parse import urlparse
 
@@ -14,7 +15,7 @@ import edge_tts
 import fitz  # PyMuPDF
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from google import genai
@@ -516,7 +517,7 @@ class StepAudioPayload(BaseModel):
 
 
 class ExplainSlideWithAudioResponse(ExplainSlideResponse):
-    """Extends ExplainSlideResponse cleanly with per-step Base64 MP3 audio & cache metadata."""
+    """Extends ExplainSlideResponse cleanly with per-step Base64 MP3 audio, cache & credit metadata."""
     step_audio: list[StepAudioPayload] = Field(
         default_factory=list,
         description="Index-aligned per-step MP3 audio payloads matching plan.steps.",
@@ -529,6 +530,216 @@ class ExplainSlideWithAudioResponse(ExplainSlideResponse):
         default=None,
         description="Supabase UUID of the indexed lecture, when persistence is enabled.",
     )
+    remaining_credits: Optional[int] = Field(
+        default=None,
+        description="Remaining daily credits (authenticated user) or trial credits (guest) after this call.",
+    )
+
+
+class MeResponse(BaseModel):
+    authenticated: bool
+    user_id: Optional[str] = None
+    email: Optional[str] = None
+    remaining_credits: int
+    max_credits: int
+    credits_reset_at: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Stage 18: Supabase Bearer JWT Verification, Credits & Guest Trial Guard
+# ---------------------------------------------------------------------------
+CREDIT_COST_TEXT = 1
+CREDIT_COST_PDF_EXPLAIN = 2
+
+
+@dataclass
+class AuthContext:
+    is_authenticated: bool
+    user_id: Optional[str]
+    email: Optional[str]
+    guest_id: Optional[str]
+    remaining_credits: int
+    max_credits: int
+    credits_reset_at: Optional[str] = None
+
+
+async def _verify_supabase_jwt(token: str) -> Optional[dict[str, Any]]:
+    """Verify a Supabase Auth Bearer JWT via GET {SUPABASE_URL}/auth/v1/user."""
+    supa_url, supa_key = db.get_supabase_credentials()
+    if not supa_url or not supa_key or not token:
+        return None
+
+    headers = {
+        "apikey": supa_key,
+        "Authorization": f"Bearer {token}",
+    }
+    try:
+        if _http_client is not None:
+            resp = await _http_client.get(
+                f"{supa_url}/auth/v1/user",
+                headers=headers,
+                timeout=8.0,
+            )
+        else:
+            async with httpx.AsyncClient(timeout=8.0) as tmp_client:
+                resp = await tmp_client.get(
+                    f"{supa_url}/auth/v1/user",
+                    headers=headers,
+                )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("id"):
+                return data
+        return None
+    except Exception as exc:
+        logger.warning("Supabase JWT verification failed: %s", exc)
+        return None
+
+
+def _extract_guest_id(request: Request) -> str:
+    raw_guest = (request.headers.get("X-Guest-Id") or "").strip()
+    if raw_guest:
+        cleaned = re.sub(r"[^A-Za-z0-9_\-:.]", "", raw_guest)[:64]
+        if cleaned:
+            return f"dev:{cleaned}"
+    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    client_ip = forwarded or (request.client.host if request.client else "unknown")
+    ip_hash = hashlib.sha256(f"lawh-guest:{client_ip}".encode("utf-8")).hexdigest()[:24]
+    return f"ip:{ip_hash}"
+
+
+async def resolve_auth_context(request: Request) -> AuthContext:
+    """
+    Resolve caller identity from Authorization: Bearer <jwt> (authenticated user)
+    or X-Guest-Id / client IP (guest trial mode with 3 free credits).
+    """
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        user_info = await _verify_supabase_jwt(token)
+        if user_info is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "code": "INVALID_TOKEN",
+                    "detail": "انتهت جلستك أو رمز الدخول غير صالح. يرجى تسجيل الدخول مرة أخرى.",
+                },
+            )
+        user_id = str(user_info["id"])
+        email = str(user_info.get("email") or "").strip() or None
+        profile = await db.get_or_reset_user_profile(
+            user_id=user_id,
+            email=email,
+            max_daily_credits=db.DEFAULT_DAILY_CREDITS,
+        )
+        return AuthContext(
+            is_authenticated=True,
+            user_id=user_id,
+            email=profile.get("email") or email,
+            guest_id=None,
+            remaining_credits=int(profile.get("daily_credits") or 0),
+            max_credits=db.DEFAULT_DAILY_CREDITS,
+            credits_reset_at=profile.get("credits_reset_at"),
+        )
+
+    guest_id = _extract_guest_id(request)
+    remaining = await db.get_guest_trial_remaining(
+        guest_id=guest_id,
+        max_credits=db.DEFAULT_GUEST_CREDITS,
+    )
+    return AuthContext(
+        is_authenticated=False,
+        user_id=None,
+        email=None,
+        guest_id=guest_id,
+        remaining_credits=remaining,
+        max_credits=db.DEFAULT_GUEST_CREDITS,
+        credits_reset_at=None,
+    )
+
+
+async def _consume_credits_or_raise(auth: AuthContext, cost: int) -> tuple[int, int]:
+    """
+    Validate and deduct credits for authenticated users (15/day) or guests (3 trial).
+    Raises structured AUTH_REQUIRED (401) for exhausted guests or INSUFFICIENT_CREDITS (402)
+    for signed-in users without enough daily credits.
+    Returns (new_remaining_credits, deducted_cost).
+    """
+    if cost <= 0:
+        if not auth.is_authenticated and auth.remaining_credits <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "code": "AUTH_REQUIRED",
+                    "detail": "انتهت محاولات التجربة المجانية (3 رصيد). سجّل دخولك مجاناً لفتح 15 رصيد يومي وحفظ محاضراتك.",
+                    "remaining_credits": 0,
+                },
+            )
+        return auth.remaining_credits, 0
+
+    if auth.is_authenticated and auth.user_id:
+        if auth.remaining_credits < cost:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail={
+                    "code": "INSUFFICIENT_CREDITS",
+                    "detail": f"رصيدك اليومي المتبقي ({auth.remaining_credits}) لا يكفي لهذه العملية ({cost} رصيد). يتجدد رصيدك تلقائياً إلى 15 رصيد كل 24 ساعة.",
+                    "remaining_credits": auth.remaining_credits,
+                    "required_credits": cost,
+                    "credits_reset_at": auth.credits_reset_at,
+                },
+            )
+        new_remaining = await db.update_user_credits(
+            user_id=auth.user_id,
+            new_credits=auth.remaining_credits - cost,
+            max_daily_credits=auth.max_credits,
+        )
+        auth.remaining_credits = new_remaining
+        return new_remaining, cost
+
+    # Guest mode: enforce 3-credit trial cap and return AUTH_REQUIRED when exhausted
+    if auth.remaining_credits < cost:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "AUTH_REQUIRED",
+                "detail": "انتهت محاولات التجربة المجانية (3 رصيد). سجّل دخولك مجاناً لفتح 15 رصيد يومي وحفظ ملفاتك السحابية.",
+                "remaining_credits": auth.remaining_credits,
+                "required_credits": cost,
+            },
+        )
+    used_now = (auth.max_credits - auth.remaining_credits) + cost
+    new_remaining = await db.set_guest_trial_used(
+        guest_id=auth.guest_id or "guest",
+        credits_used=used_now,
+        max_credits=auth.max_credits,
+    )
+    auth.remaining_credits = new_remaining
+    return new_remaining, cost
+
+
+async def _refund_credits_safe(auth: AuthContext, amount: int) -> None:
+    """Refund deducted credits if an upstream Gemini generation error occurs."""
+    if amount <= 0:
+        return
+    try:
+        if auth.is_authenticated and auth.user_id:
+            restored = await db.update_user_credits(
+                user_id=auth.user_id,
+                new_credits=auth.remaining_credits + amount,
+                max_daily_credits=auth.max_credits,
+            )
+            auth.remaining_credits = restored
+        elif auth.guest_id:
+            used_now = max(0, (auth.max_credits - auth.remaining_credits) - amount)
+            restored = await db.set_guest_trial_used(
+                guest_id=auth.guest_id,
+                credits_used=used_now,
+                max_credits=auth.max_credits,
+            )
+            auth.remaining_credits = restored
+    except Exception as exc:
+        logger.warning("Credit refund failed safely: %s", exc)
 
 
 class CachedPageSummary(BaseModel):
@@ -605,16 +816,17 @@ async def _ensure_lecture_indexed(
     file_hash: str,
     pdf_bytes: bytes,
     filename: str,
+    user_id: Optional[str] = None,
     existing_lecture: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """
-    Ensure the PDF exists in `lectures` and has its full-document chunks indexed in `lecture_chunks`.
-    Safe and non-fatal: returns the lecture row (or None if Supabase is unavailable).
+    Ensure the PDF exists in `lectures` (isolated to user_id) and has its full-document
+    chunks indexed in `lecture_chunks`. Guests skip cloud DB persistence cleanly.
     """
-    if not db.is_configured():
+    if not db.is_configured() or not user_id:
         return None
 
-    lecture = existing_lecture or await db.get_lecture_by_hash(file_hash)
+    lecture = existing_lecture or await db.get_lecture_by_hash(file_hash, user_id=user_id)
     if lecture is not None:
         if await db.has_lecture_chunks(lecture["id"]):
             return lecture
@@ -634,6 +846,7 @@ async def _ensure_lecture_indexed(
             file_hash=file_hash,
             title=title,
             total_pages=total_pages,
+            user_id=user_id,
         )
     if lecture is None:
         return None
@@ -1137,15 +1350,37 @@ async def health_check() -> dict[str, object]:
 
 
 @app.get(
+    "/api/me",
+    response_model=MeResponse,
+    summary="Return current authenticated user profile & remaining daily credits, or guest trial credits",
+)
+async def get_current_account(
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> MeResponse:
+    return MeResponse(
+        authenticated=auth.is_authenticated,
+        user_id=auth.user_id,
+        email=auth.email,
+        remaining_credits=auth.remaining_credits,
+        max_credits=auth.max_credits,
+        credits_reset_at=auth.credits_reset_at,
+    )
+
+
+@app.get(
     "/api/lectures",
     response_model=RecentLecturesResponse,
-    summary="List previously indexed lectures and their cached pages from Supabase",
+    summary="List the authenticated user's indexed lectures and cached pages from Supabase",
 )
-async def list_lectures() -> RecentLecturesResponse:
+async def list_lectures(
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> RecentLecturesResponse:
     if not db.is_configured():
         return RecentLecturesResponse(lectures=[], supabase_configured=False)
+    if not auth.is_authenticated or not auth.user_id:
+        return RecentLecturesResponse(lectures=[], supabase_configured=True)
 
-    rows = await db.list_lectures_with_cached_pages()
+    rows = await db.list_lectures_with_cached_pages(user_id=auth.user_id)
     return RecentLecturesResponse(
         lectures=[LectureSummary.model_validate(row) for row in rows],
         supabase_configured=True,
@@ -1155,18 +1390,27 @@ async def list_lectures() -> RecentLecturesResponse:
 @app.get(
     "/api/lectures/{lecture_id}/pages/{page_number}",
     response_model=ExplainSlideWithAudioResponse,
-    summary="Load a cached explained slide directly by lecture_id without re-uploading the PDF",
+    summary="Load a user-isolated cached explained slide directly by lecture_id without re-uploading the PDF",
 )
 async def get_cached_lecture_page(
     lecture_id: str,
     page_number: int,
     board_mode: Optional[BoardMode] = Query(default=None),
     use_deep_model: Optional[bool] = Query(default=None),
+    auth: AuthContext = Depends(resolve_auth_context),
 ) -> ExplainSlideWithAudioResponse:
     if not db.is_configured():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Supabase caching is not configured on the server.",
+        )
+    if not auth.is_authenticated or not auth.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "AUTH_REQUIRED",
+                "detail": "يرجى تسجيل الدخول للوصول إلى محاضراتك المحفوظة.",
+            },
         )
 
     found = await db.get_cached_page_by_lecture_id(
@@ -1174,6 +1418,7 @@ async def get_cached_lecture_page(
         page_number=page_number,
         board_mode=board_mode,
         use_deep_model=use_deep_model,
+        user_id=auth.user_id,
     )
     if found is None:
         raise HTTPException(
@@ -1183,7 +1428,9 @@ async def get_cached_lecture_page(
 
     lecture, cached_row = found
     try:
-        return _build_response_from_cache(lecture, cached_row)
+        cached_resp = _build_response_from_cache(lecture, cached_row)
+        cached_resp.remaining_credits = auth.remaining_credits
+        return cached_resp
     except (ValidationError, KeyError, ValueError) as exc:
         logger.error("Corrupted cached explained_pages row: %s", exc)
         raise HTTPException(
@@ -1454,7 +1701,11 @@ class PdfInfoResponse(BaseModel):
 )
 async def inspect_pdf_info(
     file: UploadFile = File(..., description="Lecture PDF file"),
+    auth: AuthContext = Depends(resolve_auth_context),
 ) -> PdfInfoResponse:
+    # Gate exhausted guests cleanly (0 credit cost) so mobile opens AuthModal immediately
+    await _consume_credits_or_raise(auth, cost=0)
+
     if file.content_type and file.content_type not in (
         "application/pdf",
         "application/octet-stream",
@@ -1515,6 +1766,7 @@ async def explain_slide(
         default=None,
         description="Optional brief summary of page N-1 for seamless cross-page transitions",
     ),
+    auth: AuthContext = Depends(resolve_auth_context),
 ) -> ExplainSlideWithAudioResponse:
     if _genai_client is None:
         raise HTTPException(
@@ -1536,10 +1788,10 @@ async def explain_slide(
     pdf_bytes = await _read_upload_bounded(file, MAX_PDF_SIZE_BYTES)
     file_hash = hashlib.sha256(pdf_bytes).hexdigest()
 
-    # 1b. Fast Cache Hit Path (< 0.5s): skip rendering, Gemini, and edge-tts if already cached
+    # 1b. User-Isolated Fast Cache Hit Path (< 0.5s, 0 extra credits for authenticated owner)
     existing_lecture: Optional[dict[str, Any]] = None
-    if db.is_configured():
-        existing_lecture = await db.get_lecture_by_hash(file_hash)
+    if db.is_configured() and auth.is_authenticated and auth.user_id:
+        existing_lecture = await db.get_lecture_by_hash(file_hash, user_id=auth.user_id)
         if existing_lecture is not None:
             cached_row = await db.get_cached_explained_page(
                 lecture_id=existing_lecture["id"],
@@ -1550,9 +1802,11 @@ async def explain_slide(
             if cached_row is not None:
                 try:
                     cached_response = _build_response_from_cache(existing_lecture, cached_row)
+                    cached_response.remaining_credits = auth.remaining_credits
                     elapsed_ms = (time.perf_counter() - req_started) * 1000.0
                     logger.info(
-                        "CACHE HIT | lecture=%s | page=%d/%d | mode=%s | deep=%s | %.1fms",
+                        "CACHE HIT | user=%s | lecture=%s | page=%d/%d | mode=%s | deep=%s | %.1fms",
+                        auth.user_id,
                         existing_lecture["id"],
                         page_number,
                         existing_lecture["total_pages"],
@@ -1564,121 +1818,141 @@ async def explain_slide(
                 except (ValidationError, KeyError, ValueError) as exc:
                     logger.warning("Cached row invalid; regenerating page %d: %s", page_number, exc)
 
-    # 2. Convert requested PDF page to in-memory JPEG bytes (offloaded from event loop)
+    # 1c. Enforce credit balance (2 credits for PDF page explanation) before expensive work
+    remaining_credits, deducted = await _consume_credits_or_raise(
+        auth, cost=CREDIT_COST_PDF_EXPLAIN
+    )
+
     try:
-        image_bytes, total_pages, slide_width, slide_height, current_page_text = (
-            await asyncio.to_thread(
-                _render_pdf_page_in_memory,
-                pdf_bytes,
-                page_number,
-                PDF_RENDER_DPI,
-                MAX_RENDER_DIM_PX,
-            )
-        )
-    except PdfEncryptedError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
-    except PdfPageRangeError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-    except (fitz.FileDataError, RuntimeError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Corrupted or unreadable PDF document.",
-        ) from exc
-
-    # 2b. First-Time Full-Document Indexing & Cross-Page RAG Retrieval
-    lecture_row = await _ensure_lecture_indexed(
-        file_hash=file_hash,
-        pdf_bytes=pdf_bytes,
-        filename=file.filename or "lecture.pdf",
-        existing_lecture=existing_lecture,
-    )
-    lecture_id: Optional[str] = str(lecture_row["id"]) if lecture_row else None
-    rag_context = await _retrieve_rag_context(
-        lecture_id=lecture_id,
-        exclude_page_number=page_number,
-        query_source_text=current_page_text,
-        match_count=3,
-    )
-
-    # 2c. Resolve previous slide summary safely for cross-page continuity (Page > 1)
-    effective_prev_summary: Optional[str] = (prev_page_summary or "").strip() or None
-    if page_number > 1 and not effective_prev_summary and lecture_id is not None and db.is_configured():
+        # 2. Convert requested PDF page to in-memory JPEG bytes (offloaded from event loop)
         try:
-            prev_cached = await db.get_cached_page_by_lecture_id(
-                lecture_id=lecture_id,
-                page_number=page_number - 1,
+            image_bytes, total_pages, slide_width, slide_height, current_page_text = (
+                await asyncio.to_thread(
+                    _render_pdf_page_in_memory,
+                    pdf_bytes,
+                    page_number,
+                    PDF_RENDER_DPI,
+                    MAX_RENDER_DIM_PX,
+                )
             )
-            if prev_cached is not None:
-                _, prev_row = prev_cached
-                effective_prev_summary = _summarize_cached_plan(prev_row.get("plan_json"))
-        except Exception as exc:
-            logger.warning(
-                "Cross-page summary lookup for lecture=%s page=%d failed safely: %s",
-                lecture_id,
-                page_number - 1,
-                exc,
-            )
-            effective_prev_summary = None
+        except PdfEncryptedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        except PdfPageRangeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        except (fitz.FileDataError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Corrupted or unreadable PDF document.",
+            ) from exc
 
-    # 3. Build deduplicated model fallback chain & assemble locked system prompt (with continuity + RAG)
-    model_chain = _build_model_fallback_chain(use_deep_model)
-    system_prompt = build_tutor_system_prompt(
-        board_mode,
-        rag_context=rag_context,
-        page_number=page_number,
-        prev_page_summary=effective_prev_summary,
-    )
-    continuity_hint = (
-        "You may open Step 1 with a brief 1-clause welcome since this is Page 1."
-        if page_number == 1
-        else (
-            f"This is Page {page_number} (mid-lecture): DO NOT greet or re-introduce the lecture—open Step 1 "
-            "with a natural 1-sentence transition continuing directly from the previous slide."
+        # 2b. First-Time Full-Document Indexing & Cross-Page RAG Retrieval (Authenticated Users Only)
+        lecture_row = await _ensure_lecture_indexed(
+            file_hash=file_hash,
+            pdf_bytes=pdf_bytes,
+            filename=file.filename or "lecture.pdf",
+            user_id=auth.user_id,
+            existing_lecture=existing_lecture,
         )
-    )
-    user_instruction = (
-        f"Explain slide page {page_number} of {total_pages} from this lecture PDF deeply and thoroughly. "
-        f"Do NOT summarize briefly: unpack every concept, diagram component, equation, or code line into "
-        f"6 to 8 detailed steps, including concrete mental analogies, worked examples, and an exam takeaway wb_note. "
-        f"Keep each step's speech_ar strictly 22 to 42 words in warm, clear White Saudi Educational Arabic "
-        f"(عربية سعودية بيضاء تعليمية قريبة من الفصحى المبسطة) WITHOUT Arabic harakat or raw code symbols "
-        f"(#, {{}}, [], ;) inside speech_ar, placing a natural Arabic classifier noun right before every English "
-        f"technical term. {continuity_hint} For EVERY wb_code action, you MUST populate the `code` field with "
-        f"3 to 8 lines of real runnable code separated by real newlines (never empty). "
-        f"Follow board_mode='{board_mode}' strictly and return a valid LecturePlan JSON."
-    )
+        lecture_id: Optional[str] = str(lecture_row["id"]) if lecture_row else None
+        rag_context = await _retrieve_rag_context(
+            lecture_id=lecture_id,
+            exclude_page_number=page_number,
+            query_source_text=current_page_text,
+            match_count=3,
+        )
 
-    logger.info(
-        "Explaining page %d/%d | mode=%s | chain=%s | img_kb=%.1f",
-        page_number,
-        total_pages,
-        board_mode,
-        " -> ".join(model_chain),
-        len(image_bytes) / 1024.0,
-    )
+        # 2c. Resolve previous slide summary safely for cross-page continuity (Page > 1)
+        effective_prev_summary: Optional[str] = (prev_page_summary or "").strip() or None
+        if (
+            page_number > 1
+            and not effective_prev_summary
+            and lecture_id is not None
+            and auth.user_id
+            and db.is_configured()
+        ):
+            try:
+                prev_cached = await db.get_cached_page_by_lecture_id(
+                    lecture_id=lecture_id,
+                    page_number=page_number - 1,
+                    user_id=auth.user_id,
+                )
+                if prev_cached is not None:
+                    _, prev_row = prev_cached
+                    effective_prev_summary = _summarize_cached_plan(prev_row.get("plan_json"))
+            except Exception as exc:
+                logger.warning(
+                    "Cross-page summary lookup for lecture=%s page=%d failed safely: %s",
+                    lecture_id,
+                    page_number - 1,
+                    exc,
+                )
+                effective_prev_summary = None
 
-    # 4. Call official google-genai SDK asynchronously across fallback chain with backoff + validation retry
-    plan, used_model = await _generate_plan_with_fallback(
-        image_bytes=image_bytes,
-        system_prompt=system_prompt,
-        user_instruction=user_instruction,
-        model_chain=model_chain,
-    )
+        # 3. Build deduplicated model fallback chain & assemble locked system prompt (with continuity + RAG)
+        model_chain = _build_model_fallback_chain(use_deep_model)
+        system_prompt = build_tutor_system_prompt(
+            board_mode,
+            rag_context=rag_context,
+            page_number=page_number,
+            prev_page_summary=effective_prev_summary,
+        )
+        continuity_hint = (
+            "You may open Step 1 with a brief 1-clause welcome since this is Page 1."
+            if page_number == 1
+            else (
+                f"This is Page {page_number} (mid-lecture): DO NOT greet or re-introduce the lecture—open Step 1 "
+                "with a natural 1-sentence transition continuing directly from the previous slide."
+            )
+        )
+        user_instruction = (
+            f"Explain slide page {page_number} of {total_pages} from this lecture PDF deeply and thoroughly. "
+            f"Do NOT summarize briefly: unpack every concept, diagram component, equation, or code line into "
+            f"6 to 8 detailed steps, including concrete mental analogies, worked examples, and an exam takeaway wb_note. "
+            f"Keep each step's speech_ar strictly 22 to 42 words in warm, clear White Saudi Educational Arabic "
+            f"(عربية سعودية بيضاء تعليمية قريبة من الفصحى المبسطة) WITHOUT Arabic harakat or raw code symbols "
+            f"(#, {{}}, [], ;) inside speech_ar, placing a natural Arabic classifier noun right before every English "
+            f"technical term. {continuity_hint} For EVERY wb_code action, you MUST populate the `code` field with "
+            f"3 to 8 lines of real runnable code separated by real newlines (never empty). "
+            f"Follow board_mode='{board_mode}' strictly and return a valid LecturePlan JSON."
+        )
+
+        logger.info(
+            "Explaining page %d/%d | auth=%s | mode=%s | chain=%s | img_kb=%.1f | rem_credits=%d",
+            page_number,
+            total_pages,
+            auth.user_id or auth.guest_id,
+            board_mode,
+            " -> ".join(model_chain),
+            len(image_bytes) / 1024.0,
+            remaining_credits,
+        )
+
+        # 4. Call official google-genai SDK asynchronously across fallback chain
+        plan, used_model = await _generate_plan_with_fallback(
+            image_bytes=image_bytes,
+            system_prompt=system_prompt,
+            user_instruction=user_instruction,
+            model_chain=model_chain,
+        )
+    except Exception:
+        # Automatic refund if PDF validation or upstream Gemini generation fails
+        await _refund_credits_safe(auth, deducted)
+        raise
 
     sanitized_plan = _sanitize_plan(plan, board_mode)
     encoded_b64 = base64.b64encode(image_bytes).decode("ascii")
 
-    # 6. Synthesize Iraqi-English neural MP3 audio for every step concurrently in memory
+    # 6. Synthesize bilingual neural MP3 audio for every step concurrently in memory
     step_audio = await _synthesize_plan_audio(sanitized_plan)
 
-    # 7. Persist generated LecturePlan, rendered JPEG, and Base64 MP3s into Supabase cache
-    if lecture_id is not None and db.is_configured():
+    # 7. Persist generated LecturePlan, rendered JPEG, and Base64 MP3s into Supabase cache (Auth Users Only)
+    if lecture_id is not None and auth.is_authenticated and db.is_configured():
         await db.save_explained_page(
             lecture_id=lecture_id,
             page_number=page_number,
@@ -1692,7 +1966,7 @@ async def explain_slide(
         )
 
     logger.info(
-        "Completed page %d/%d | used_model=%s | steps=%d | audio_ready=%d/%d | voice=%s | rag=%s | cached=False",
+        "Completed page %d/%d | used_model=%s | steps=%d | audio_ready=%d/%d | voice=%s | rag=%s | cached=False | rem_credits=%d",
         page_number,
         total_pages,
         used_model,
@@ -1701,6 +1975,7 @@ async def explain_slide(
         len(step_audio),
         TTS_VOICE,
         bool(rag_context),
+        remaining_credits,
     )
 
     return ExplainSlideWithAudioResponse(
@@ -1713,6 +1988,7 @@ async def explain_slide(
         step_audio=step_audio,
         cached=False,
         lecture_id=lecture_id,
+        remaining_credits=remaining_credits,
     )
 
 
@@ -1721,7 +1997,10 @@ async def explain_slide(
     response_model=ExplainSlideWithAudioResponse,
     summary="Interactive Slide Q&A: answer a student's follow-up question in 1-3 live whiteboard steps + bilingual audio",
 )
-async def ask_slide_question(payload: AskSlideRequest) -> ExplainSlideWithAudioResponse:
+async def ask_slide_question(
+    payload: AskSlideRequest,
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> ExplainSlideWithAudioResponse:
     if _genai_client is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1735,82 +2014,93 @@ async def ask_slide_question(payload: AskSlideRequest) -> ExplainSlideWithAudioR
             detail="Question cannot be empty.",
         )
 
-    # 1. Retrieve cached slide JPEG + full-lecture RAG chunks (exclude_page_number=0 -> all pages)
-    image_bytes: Optional[bytes] = None
-    slide_image_data_uri = ""
-    slide_width = 1280
-    slide_height = 720
-    total_pages = max(1, payload.page_number)
-    rag_context: Optional[str] = None
+    remaining_credits, deducted = await _consume_credits_or_raise(
+        auth, cost=CREDIT_COST_TEXT
+    )
 
-    if payload.lecture_id and db.is_configured():
-        found_page = await db.get_cached_page_by_lecture_id(
-            lecture_id=payload.lecture_id,
-            page_number=payload.page_number,
+    try:
+        # 1. Retrieve user-isolated cached slide JPEG + full-lecture RAG chunks
+        image_bytes: Optional[bytes] = None
+        slide_image_data_uri = ""
+        slide_width = 1280
+        slide_height = 720
+        total_pages = max(1, payload.page_number)
+        rag_context: Optional[str] = None
+
+        if payload.lecture_id and auth.is_authenticated and auth.user_id and db.is_configured():
+            found_page = await db.get_cached_page_by_lecture_id(
+                lecture_id=payload.lecture_id,
+                page_number=payload.page_number,
+                user_id=auth.user_id,
+            )
+            if found_page is not None:
+                lecture_row, cached_row = found_page
+                total_pages = max(1, int(lecture_row.get("total_pages") or payload.page_number))
+                slide_width = max(1, int(cached_row.get("slide_width") or 1280))
+                slide_height = max(1, int(cached_row.get("slide_height") or 720))
+                raw_img = str(cached_row.get("page_image_base64") or "")
+                if raw_img:
+                    raw_b64 = raw_img.split("base64,", 1)[1] if "base64," in raw_img else raw_img
+                    try:
+                        image_bytes = base64.b64decode(raw_b64)
+                        slide_image_data_uri = (
+                            raw_img
+                            if raw_img.startswith("data:image/")
+                            else f"data:image/jpeg;base64,{raw_b64}"
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to decode cached slide image for /api/ask: %s", exc)
+
+                rag_context = await _retrieve_rag_context(
+                    lecture_id=payload.lecture_id,
+                    exclude_page_number=0,  # Search across ALL pages of the lecture
+                    query_source_text=cleaned_question,
+                    match_count=4,
+                )
+
+        # Without an image, force whiteboard mode so Gemini never emits pdf_highlight coordinates
+        effective_board_mode: BoardMode = (
+            payload.board_mode
+            if (image_bytes is not None or payload.board_mode == "whiteboard")
+            else "whiteboard"
         )
-        if found_page is not None:
-            lecture_row, cached_row = found_page
-            total_pages = max(1, int(lecture_row.get("total_pages") or payload.page_number))
-            slide_width = max(1, int(cached_row.get("slide_width") or 1280))
-            slide_height = max(1, int(cached_row.get("slide_height") or 720))
-            raw_img = str(cached_row.get("page_image_base64") or "")
-            if raw_img:
-                raw_b64 = raw_img.split("base64,", 1)[1] if "base64," in raw_img else raw_img
-                try:
-                    image_bytes = base64.b64decode(raw_b64)
-                    slide_image_data_uri = (
-                        raw_img
-                        if raw_img.startswith("data:image/")
-                        else f"data:image/jpeg;base64,{raw_b64}"
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to decode cached slide image for /api/ask: %s", exc)
 
-        rag_context = await _retrieve_rag_context(
-            lecture_id=payload.lecture_id,
-            exclude_page_number=0,  # Search across ALL pages of the lecture
-            query_source_text=cleaned_question,
-            match_count=4,
+        # 2. Build focused 1-3 step Q&A prompt & run Gemini fallback chain
+        model_chain = _build_model_fallback_chain(use_deep_model=False)
+        system_prompt = build_qa_system_prompt(
+            board_mode=effective_board_mode,
+            current_plan_context=payload.current_plan_context,
+            rag_context=rag_context,
+        )
+        user_instruction = (
+            f"Student question about slide page {payload.page_number}: \"{cleaned_question}\"\n"
+            f"Answer ONLY this question directly in 1 to 3 focused teaching steps using warm White Saudi Educational Arabic "
+            f"with natural Arabic classifier nouns right before English technical terms (no harakat or raw symbols in speech_ar). "
+            f"Follow board_mode='{effective_board_mode}' strictly, NEVER emit clear_board when using whiteboard/auto mode, "
+            f"and populate real multi-line `code` for any wb_code action."
         )
 
-    # Without an image, force whiteboard mode so Gemini never emits pdf_highlight coordinates
-    effective_board_mode: BoardMode = (
-        payload.board_mode
-        if (image_bytes is not None or payload.board_mode == "whiteboard")
-        else "whiteboard"
-    )
+        logger.info(
+            "Answering Q&A | auth=%s | lecture=%s | page=%d | mode=%s | has_img=%s | has_rag=%s | rem_credits=%d | q=%r",
+            auth.user_id or auth.guest_id,
+            payload.lecture_id,
+            payload.page_number,
+            effective_board_mode,
+            image_bytes is not None,
+            bool(rag_context),
+            remaining_credits,
+            cleaned_question[:80],
+        )
 
-    # 2. Build focused 1-3 step Q&A prompt & run Gemini fallback chain
-    model_chain = _build_model_fallback_chain(use_deep_model=False)
-    system_prompt = build_qa_system_prompt(
-        board_mode=effective_board_mode,
-        current_plan_context=payload.current_plan_context,
-        rag_context=rag_context,
-    )
-    user_instruction = (
-        f"Student question about slide page {payload.page_number}: \"{cleaned_question}\"\n"
-        f"Answer ONLY this question directly in 1 to 3 focused teaching steps using warm White Saudi Educational Arabic "
-        f"with natural Arabic classifier nouns right before English technical terms (no harakat or raw symbols in speech_ar). "
-        f"Follow board_mode='{effective_board_mode}' strictly, NEVER emit clear_board when using whiteboard/auto mode, "
-        f"and populate real multi-line `code` for any wb_code action."
-    )
-
-    logger.info(
-        "Answering Q&A | lecture=%s | page=%d | mode=%s | has_img=%s | has_rag=%s | q=%r",
-        payload.lecture_id,
-        payload.page_number,
-        effective_board_mode,
-        image_bytes is not None,
-        bool(rag_context),
-        cleaned_question[:80],
-    )
-
-    plan, used_model = await _generate_plan_with_fallback(
-        image_bytes=image_bytes,
-        system_prompt=system_prompt,
-        user_instruction=user_instruction,
-        model_chain=model_chain,
-    )
+        plan, used_model = await _generate_plan_with_fallback(
+            image_bytes=image_bytes,
+            system_prompt=system_prompt,
+            user_instruction=user_instruction,
+            model_chain=model_chain,
+        )
+    except Exception:
+        await _refund_credits_safe(auth, deducted)
+        raise
 
     # Belt-and-suspenders no-wipe guardrail: strip clear_board for auto/whiteboard Q&A steps
     sanitized_plan = _sanitize_plan(
@@ -1823,13 +2113,14 @@ async def ask_slide_question(payload: AskSlideRequest) -> ExplainSlideWithAudioR
     step_audio = await _synthesize_plan_audio(sanitized_plan)
 
     logger.info(
-        "Completed Q&A | lecture=%s | page=%d | used_model=%s | steps=%d | audio_ready=%d/%d",
+        "Completed Q&A | lecture=%s | page=%d | used_model=%s | steps=%d | audio_ready=%d/%d | rem_credits=%d",
         payload.lecture_id,
         payload.page_number,
         used_model,
         len(sanitized_plan.steps),
         sum(1 for a in step_audio if a.audio_base64),
         len(step_audio),
+        remaining_credits,
     )
 
     return ExplainSlideWithAudioResponse(
@@ -1841,7 +2132,8 @@ async def ask_slide_question(payload: AskSlideRequest) -> ExplainSlideWithAudioR
         total_pages=total_pages,
         step_audio=step_audio,
         cached=False,
-        lecture_id=payload.lecture_id,
+        lecture_id=payload.lecture_id if auth.is_authenticated else None,
+        remaining_credits=remaining_credits,
     )
 
 
@@ -1945,7 +2237,10 @@ async def _ground_question_with_search(question: str) -> tuple[str, list[str]]:
     response_model=ExplainSlideWithAudioResponse,
     summary="Standalone Free-Form AI Tutor (No-PDF Mode) with two-stage web source grounding & bilingual audio",
 )
-async def ask_free_question(payload: FreeAskRequest) -> ExplainSlideWithAudioResponse:
+async def ask_free_question(
+    payload: FreeAskRequest,
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> ExplainSlideWithAudioResponse:
     if _genai_client is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1959,44 +2254,54 @@ async def ask_free_question(payload: FreeAskRequest) -> ExplainSlideWithAudioRes
             detail="Question cannot be empty.",
         )
 
-    # Stage 1: Optional Google Search Grounding (fails open safely to ("", []))
-    grounded_facts = ""
-    sources: list[str] = []
-    if payload.search_sources:
-        grounded_facts, sources = await _ground_question_with_search(cleaned_question)
-
-    # Stage 2: Structured LecturePlan generation in strict whiteboard-only zero-wipe mode
-    is_followup = bool(payload.history)
-    model_chain = _build_model_fallback_chain(use_deep_model=False)
-    system_prompt = build_free_tutor_system_prompt(
-        grounded_facts=grounded_facts,
-        sources=sources,
-        history=payload.history,
-    )
-    step_target = "1 to 3 focused follow-up steps" if is_followup else "4 to 6 rich teaching steps"
-    user_instruction = (
-        f"Student question: \"{cleaned_question}\"\n"
-        f"Teach this clearly from scratch on the whiteboard in {step_target} using warm White Saudi Educational Arabic "
-        f"(no harakat or raw symbols in speech_ar, Arabic classifier nouns before English terms). "
-        f"Use mode='whiteboard' for every step, NEVER emit clear_board or bbox, choose subject-appropriate visual tools "
-        f"(wb_equation, wb_diagram, wb_table, wb_flow_card, wb_note; use wb_code ONLY for programming topics), "
-        f"and return a valid LecturePlan JSON."
+    remaining_credits, deducted = await _consume_credits_or_raise(
+        auth, cost=CREDIT_COST_TEXT
     )
 
-    logger.info(
-        "Free Q&A | followup=%s | search=%s | grounded_sources=%d | q=%r",
-        is_followup,
-        payload.search_sources,
-        len(sources),
-        cleaned_question[:80],
-    )
+    try:
+        # Stage 1: Optional Google Search Grounding (fails open safely to ("", []))
+        grounded_facts = ""
+        sources: list[str] = []
+        if payload.search_sources:
+            grounded_facts, sources = await _ground_question_with_search(cleaned_question)
 
-    plan, used_model = await _generate_plan_with_fallback(
-        image_bytes=None,
-        system_prompt=system_prompt,
-        user_instruction=user_instruction,
-        model_chain=model_chain,
-    )
+        # Stage 2: Structured LecturePlan generation in strict whiteboard-only zero-wipe mode
+        is_followup = bool(payload.history)
+        model_chain = _build_model_fallback_chain(use_deep_model=False)
+        system_prompt = build_free_tutor_system_prompt(
+            grounded_facts=grounded_facts,
+            sources=sources,
+            history=payload.history,
+        )
+        step_target = "1 to 3 focused follow-up steps" if is_followup else "4 to 6 rich teaching steps"
+        user_instruction = (
+            f"Student question: \"{cleaned_question}\"\n"
+            f"Teach this clearly from scratch on the whiteboard in {step_target} using warm White Saudi Educational Arabic "
+            f"(no harakat or raw symbols in speech_ar, Arabic classifier nouns before English terms). "
+            f"Use mode='whiteboard' for every step, NEVER emit clear_board or bbox, choose subject-appropriate visual tools "
+            f"(wb_equation, wb_diagram, wb_table, wb_flow_card, wb_note; use wb_code ONLY for programming topics), "
+            f"and return a valid LecturePlan JSON."
+        )
+
+        logger.info(
+            "Free Q&A | auth=%s | followup=%s | search=%s | grounded_sources=%d | rem_credits=%d | q=%r",
+            auth.user_id or auth.guest_id,
+            is_followup,
+            payload.search_sources,
+            len(sources),
+            remaining_credits,
+            cleaned_question[:80],
+        )
+
+        plan, used_model = await _generate_plan_with_fallback(
+            image_bytes=None,
+            system_prompt=system_prompt,
+            user_instruction=user_instruction,
+            model_chain=model_chain,
+        )
+    except Exception:
+        await _refund_credits_safe(auth, deducted)
+        raise
 
     sanitized_plan = _sanitize_plan(
         plan,
@@ -2029,12 +2334,13 @@ async def ask_free_question(payload: FreeAskRequest) -> ExplainSlideWithAudioRes
     step_audio = await _synthesize_plan_audio(sanitized_plan)
 
     logger.info(
-        "Completed Free Q&A | used_model=%s | steps=%d | sources=%d | audio_ready=%d/%d",
+        "Completed Free Q&A | used_model=%s | steps=%d | sources=%d | audio_ready=%d/%d | rem_credits=%d",
         used_model,
         len(sanitized_plan.steps),
         len(sanitized_plan.sources or []),
         sum(1 for a in step_audio if a.audio_base64),
         len(step_audio),
+        remaining_credits,
     )
 
     return ExplainSlideWithAudioResponse(
@@ -2047,4 +2353,5 @@ async def ask_free_question(payload: FreeAskRequest) -> ExplainSlideWithAudioRes
         step_audio=step_audio,
         cached=False,
         lecture_id=None,
+        remaining_credits=remaining_credits,
     )
