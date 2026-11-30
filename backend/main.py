@@ -10,7 +10,7 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 from urllib.parse import urlparse
 
@@ -41,6 +41,8 @@ from schema import (
     ExplainSlideResponse,
     FreeAskRequest,
     LecturePlan,
+    RedeemCodeRequest,
+    RedeemCodeResponse,
     SaveBoardSessionRequest,
     VisualAction,
 )
@@ -99,6 +101,19 @@ PDF_INFO_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("PDF_INFO_RATE_LIMIT_PER
 GUEST_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("GUEST_RATE_LIMIT_PER_MIN", "15")))
 LECTURE_UPLOAD_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("LECTURE_UPLOAD_RATE_LIMIT_PER_MIN", "10")))
 SESSION_WRITE_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("SESSION_WRITE_RATE_LIMIT_PER_MIN", "30")))
+
+# Stage 21: Developer Admin Accounts, BYOK & Lawh Pro Redemption Guardrails
+_raw_admin_emails = os.getenv("ADMIN_EMAILS")
+if _raw_admin_emails is None:
+    ADMIN_EMAILS: set[str] = {"ha9160034@gmail.com"}
+else:
+    ADMIN_EMAILS = {
+        entry.strip().lower()
+        for entry in _raw_admin_emails.split(",")
+        if entry.strip()
+    }
+BYOK_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("BYOK_RATE_LIMIT_PER_MIN", "20")))
+REDEEM_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("REDEEM_RATE_LIMIT_PER_MIN", "5")))
 
 # Bilingual TTS Configuration:
 # Primary (optional): Google Cloud TTS Chirp 3 HD — disabled by default unless GOOGLE_TTS_API_KEY is explicitly set separately from GEMINI_API_KEY
@@ -643,6 +658,18 @@ class ExplainSlideWithAudioResponse(ExplainSlideResponse):
         default=None,
         description="Remaining daily credits (authenticated user) or trial credits (guest) after this call.",
     )
+    is_admin: bool = Field(
+        default=False,
+        description="True when the authenticated caller is a verified developer admin.",
+    )
+    byok_active: bool = Field(
+        default=False,
+        description="True when this request used a valid personal BYOK Gemini API key.",
+    )
+    user_plan: Literal["free", "pro"] = Field(
+        default="free",
+        description="Active subscription plan for the caller ('free' or 'pro').",
+    )
 
 
 class MeResponse(BaseModel):
@@ -652,6 +679,10 @@ class MeResponse(BaseModel):
     remaining_credits: int
     max_credits: int
     credits_reset_at: Optional[str] = None
+    is_admin: bool = False
+    byok_active: bool = False
+    plan: Literal["free", "pro"] = "free"
+    pro_expires_at: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -720,6 +751,16 @@ _session_write_rate_limiter = _BoundedRateLimiter(
     window_sec=60.0,
     max_keys=4096,
 )
+_byok_rate_limiter = _BoundedRateLimiter(
+    max_requests=BYOK_RATE_LIMIT_PER_MIN,
+    window_sec=60.0,
+    max_keys=4096,
+)
+_redeem_rate_limiter = _BoundedRateLimiter(
+    max_requests=REDEEM_RATE_LIMIT_PER_MIN,
+    window_sec=60.0,
+    max_keys=4096,
+)
 
 
 def _enforce_rate_limit(limiter: _BoundedRateLimiter, key: str, detail: str) -> None:
@@ -744,6 +785,48 @@ class AuthContext:
     guest_ip_key: Optional[str] = None
     guest_dev_key: Optional[str] = None
     client_ip: str = "unknown"
+    is_admin: bool = False
+    plan: Literal["free", "pro"] = "free"
+    pro_expires_at: Optional[str] = None
+    byok_active: bool = False
+    byok_key: Optional[str] = field(default=None, repr=False)
+
+
+_BYOK_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_BYOK_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_\-\.]+$")
+
+
+def _extract_user_gemini_key(request: Request) -> Optional[str]:
+    """
+    Safely parse and validate an optional user-provided BYOK Gemini API key from X-User-Gemini-Key.
+    Rejects control characters and keys outside 20..128 safe characters. Never logs the raw value.
+    """
+    raw = request.headers.get("X-User-Gemini-Key")
+    if not raw:
+        return None
+    if _BYOK_CONTROL_CHARS_RE.search(raw):
+        return None
+    cleaned = raw.strip()
+    if not (20 <= len(cleaned) <= 128):
+        return None
+    if not _BYOK_KEY_PATTERN.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _resolve_genai_client(auth: AuthContext) -> tuple[genai.Client, bool]:
+    """
+    Return (genai_client, is_byok) for this request.
+    Creates a request-scoped Gemini client when BYOK is active, otherwise uses the shared server client.
+    """
+    if auth.byok_active and auth.byok_key:
+        return genai.Client(api_key=auth.byok_key), True
+    if _genai_client is not None:
+        return _genai_client, False
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Server misconfiguration: GEMINI_API_KEY is missing.",
+    )
 
 
 def _require_authenticated(
@@ -831,8 +914,12 @@ def _extract_guest_keys(request: Request) -> tuple[str, Optional[str], str]:
 async def resolve_auth_context(request: Request) -> AuthContext:
     """
     Resolve caller identity from Authorization: Bearer <jwt> (authenticated user)
-    or verified client IP + optional X-Guest-Id (guest trial mode with 3 free credits).
+    or verified client IP + optional X-Guest-Id (guest trial mode with 3 free credits),
+    plus optional validated BYOK header (X-User-Gemini-Key).
     """
+    byok_key = _extract_user_gemini_key(request)
+    byok_active = bool(byok_key)
+
     auth_header = (request.headers.get("Authorization") or "").strip()
     if auth_header.lower().startswith("bearer "):
         client_ip = _extract_verified_client_ip(request)
@@ -848,11 +935,15 @@ async def resolve_auth_context(request: Request) -> AuthContext:
             )
         user_id = str(user_info["id"])
         email = str(user_info.get("email") or "").strip() or None
+        is_admin = bool(email and email.strip().lower() in ADMIN_EMAILS)
         profile = await db.get_or_reset_user_profile(
             user_id=user_id,
             email=email,
             max_daily_credits=db.DEFAULT_DAILY_CREDITS,
         )
+        raw_plan = str(profile.get("plan") or "free").strip().lower()
+        plan: Literal["free", "pro"] = "pro" if raw_plan == "pro" else "free"
+        pro_expires_at = profile.get("pro_expires_at") or None
         return AuthContext(
             is_authenticated=True,
             user_id=user_id,
@@ -864,6 +955,11 @@ async def resolve_auth_context(request: Request) -> AuthContext:
             guest_ip_key=None,
             guest_dev_key=None,
             client_ip=client_ip,
+            is_admin=is_admin,
+            plan=plan,
+            pro_expires_at=pro_expires_at,
+            byok_active=byok_active,
+            byok_key=byok_key,
         )
 
     ip_key, dev_key, client_ip = _extract_guest_keys(request)
@@ -884,16 +980,43 @@ async def resolve_auth_context(request: Request) -> AuthContext:
         guest_ip_key=ip_key,
         guest_dev_key=dev_key,
         client_ip=client_ip,
+        is_admin=False,
+        plan="free",
+        pro_expires_at=None,
+        byok_active=byok_active,
+        byok_key=byok_key,
     )
 
 
 async def _consume_credits_or_raise(auth: AuthContext, cost: int) -> tuple[int, int]:
     """
-    Atomically validate and deduct credits for authenticated users (15/day) or guests (3 trial).
+    Atomically validate and deduct credits for authenticated users (15/day) or guests (3 trial),
+    with Stage 21 bypasses for verified developer admins, BYOK callers, and active Lawh Pro users.
     Raises structured AUTH_REQUIRED (401) for exhausted guests or INSUFFICIENT_CREDITS (402)
     for signed-in users without enough daily credits.
     Returns (new_remaining_credits, deducted_cost).
     """
+    if auth.is_admin:
+        return auth.remaining_credits, 0
+
+    if auth.byok_active:
+        if cost > 0:
+            _enforce_rate_limit(
+                _byok_rate_limiter,
+                f"ip:{auth.client_ip}",
+                "Too many BYOK requests. Please wait a moment and try again.",
+            )
+        return auth.remaining_credits, 0
+
+    if auth.is_authenticated and auth.plan == "pro":
+        if cost > 0:
+            _enforce_rate_limit(
+                _byok_rate_limiter,
+                f"pro:{auth.user_id}",
+                "Too many requests. Please wait a moment and try again.",
+            )
+        return auth.remaining_credits, 0
+
     if cost <= 0:
         if not auth.is_authenticated and auth.remaining_credits <= 0:
             raise HTTPException(
@@ -1038,9 +1161,12 @@ async def _embed_texts(
     texts: list[str],
     task_type: Literal["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"],
     batch_size: int = 50,
+    genai_client: Optional[genai.Client] = None,
+    is_byok: bool = False,
 ) -> list[list[float]]:
     """Generate 768-dim embeddings via gemini-embedding-001 in batches."""
-    if _genai_client is None or not texts:
+    active_client = genai_client or _genai_client
+    if active_client is None or not texts:
         return []
 
     vectors: list[list[float]] = []
@@ -1051,11 +1177,19 @@ async def _embed_texts(
 
     for start in range(0, len(texts), batch_size):
         batch = texts[start : start + batch_size]
-        resp = await _genai_client.aio.models.embed_content(
-            model=EMBEDDING_MODEL,
-            contents=batch,
-            config=config,
-        )
+        try:
+            resp = await active_client.aio.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=batch,
+                config=config,
+            )
+        except Exception as exc:
+            if is_byok:
+                logger.warning(
+                    "BYOK embedding batch failed (%s)",
+                    type(exc).__name__,
+                )
+            raise
         embeddings = getattr(resp, "embeddings", None) or []
         for emb in embeddings:
             values = list(getattr(emb, "values", None) or [])
@@ -1073,6 +1207,8 @@ async def _ensure_lecture_indexed(
     existing_lecture: Optional[dict[str, Any]] = None,
     storage_path: Optional[str] = None,
     file_size_bytes: Optional[int] = None,
+    genai_client: Optional[genai.Client] = None,
+    is_byok: bool = False,
 ) -> Optional[dict[str, Any]]:
     """
     Ensure the PDF exists in `lectures` (isolated to user_id) and has its full-document
@@ -1154,6 +1290,8 @@ async def _ensure_lecture_indexed(
         vectors = await _embed_texts(
             [c["chunk_text"] for c in raw_chunks],
             task_type="RETRIEVAL_DOCUMENT",
+            genai_client=genai_client,
+            is_byok=is_byok,
         )
         if len(vectors) == len(raw_chunks):
             for chunk_item, vec in zip(raw_chunks, vectors):
@@ -1175,7 +1313,10 @@ async def _ensure_lecture_indexed(
                 lecture["id"],
             )
     except Exception as exc:
-        logger.warning("Full-PDF embedding/indexing failed (continuing without RAG): %s", exc)
+        logger.warning(
+            "Full-PDF embedding/indexing failed (continuing without RAG): %s",
+            type(exc).__name__ if is_byok else exc,
+        )
 
     return lecture
 
@@ -1185,6 +1326,8 @@ async def _retrieve_rag_context(
     exclude_page_number: int,
     query_source_text: str,
     match_count: int = 3,
+    genai_client: Optional[genai.Client] = None,
+    is_byok: bool = False,
 ) -> Optional[str]:
     """
     Fetch top related chunks from a lecture via pgvector similarity search.
@@ -1198,7 +1341,12 @@ async def _retrieve_rag_context(
         return None
 
     try:
-        query_vecs = await _embed_texts([query_text], task_type="RETRIEVAL_QUERY")
+        query_vecs = await _embed_texts(
+            [query_text],
+            task_type="RETRIEVAL_QUERY",
+            genai_client=genai_client,
+            is_byok=is_byok,
+        )
         if not query_vecs:
             return None
         matches = await db.match_lecture_chunks(
@@ -1228,13 +1376,17 @@ async def _retrieve_rag_context(
         )
         return "\n".join(formatted_lines)
     except Exception as exc:
-        logger.warning("RAG retrieval failed (continuing without RAG context): %s", exc)
+        logger.warning(
+            "RAG retrieval failed (continuing without RAG context): %s",
+            type(exc).__name__ if is_byok else exc,
+        )
         return None
 
 
 def _build_response_from_cache(
     lecture: dict[str, Any],
     cached_row: dict[str, Any],
+    auth: Optional[AuthContext] = None,
 ) -> ExplainSlideWithAudioResponse:
     """Reconstruct ExplainSlideWithAudioResponse from a Supabase explained_pages row."""
     plan = LecturePlan.model_validate(cached_row["plan_json"])
@@ -1258,6 +1410,10 @@ def _build_response_from_cache(
         step_audio=step_audio,
         cached=True,
         lecture_id=str(lecture["id"]),
+        remaining_credits=auth.remaining_credits if auth is not None else None,
+        is_admin=auth.is_admin if auth is not None else False,
+        byok_active=auth.byok_active if auth is not None else False,
+        user_plan=auth.plan if auth is not None else "free",
     )
 
 
@@ -1634,6 +1790,102 @@ async def get_current_account(
         remaining_credits=auth.remaining_credits,
         max_credits=auth.max_credits,
         credits_reset_at=auth.credits_reset_at,
+        is_admin=auth.is_admin,
+        byok_active=auth.byok_active,
+        plan=auth.plan,
+        pro_expires_at=auth.pro_expires_at,
+    )
+
+
+_REDEEM_ERROR_MESSAGES: dict[str, str] = {
+    "INVALID_CODE": (
+        "كود التفعيل غير صحيح. تأكد من كتابة الكود بدقة وحاول مرة أخرى. • "
+        "Invalid activation code. Please check the code and try again."
+    ),
+    "ALREADY_REDEEMED": (
+        "تم استخدام كود التفعيل هذا مسبقاً. • "
+        "This activation code has already been redeemed."
+    ),
+    "CODE_EXPIRED": (
+        "انتهت صلاحية كود التفعيل هذا. • "
+        "This activation code has expired."
+    ),
+}
+
+
+@app.post(
+    "/api/subscription/redeem",
+    response_model=RedeemCodeResponse,
+    summary="Redeem a Lawh Pro activation code for the authenticated user",
+)
+async def redeem_subscription_code(
+    payload: RedeemCodeRequest,
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> RedeemCodeResponse:
+    user_id = _require_authenticated(
+        auth,
+        "يرجى تسجيل الدخول لتفعيل اشتراك لَوح برو.",
+    )
+    if not db.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase subscription service is not configured on the server.",
+        )
+
+    _enforce_rate_limit(
+        _redeem_rate_limiter,
+        f"user:{user_id}",
+        "محاولات تفعيل كثيرة جداً. يرجى الانتظار دقيقة ثم المحاولة مجدداً. • Too many redemption attempts. Please wait a minute and try again.",
+    )
+    _enforce_rate_limit(
+        _redeem_rate_limiter,
+        f"ip:{auth.client_ip}",
+        "محاولات تفعيل كثيرة جداً. يرجى الانتظار دقيقة ثم المحاولة مجدداً. • Too many redemption attempts. Please wait a minute and try again.",
+    )
+
+    result = await db.redeem_activation_code(
+        payload.code,
+        user_id=user_id,
+        email=auth.email,
+    )
+
+    if not result.get("success"):
+        status_code = str(result.get("status_code") or "INVALID_CODE").strip().upper()
+        if status_code == "SERVICE_UNAVAILABLE":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": "SERVICE_UNAVAILABLE",
+                    "detail": (
+                        "خدمة التفعيل غير متاحة مؤقتاً. يرجى المحاولة بعد قليل. • "
+                        "Subscription activation service is temporarily unavailable."
+                    ),
+                },
+            )
+        err_msg = _REDEEM_ERROR_MESSAGES.get(
+            status_code,
+            _REDEEM_ERROR_MESSAGES["INVALID_CODE"],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": status_code,
+                "detail": err_msg,
+            },
+        )
+
+    pro_expires_at = result.get("pro_expires_at")
+    logger.info(
+        "Lawh Pro redeemed | user=%s | plan=%s | expires=%s",
+        user_id,
+        result.get("plan"),
+        pro_expires_at,
+    )
+    return RedeemCodeResponse(
+        success=True,
+        plan="pro",
+        pro_expires_at=pro_expires_at,
+        message="تم تفعيل اشتراك لَوح برو بنجاح! • Lawh Pro activated successfully!",
     )
 
 
@@ -1744,6 +1996,11 @@ async def upload_cloud_lecture(
                 detail="Failed to store PDF in cloud storage. Please try again later.",
             )
 
+    upload_genai_client = (
+        genai.Client(api_key=auth.byok_key)
+        if (auth.byok_active and auth.byok_key)
+        else _genai_client
+    )
     lecture_row = await _ensure_lecture_indexed(
         file_hash=file_hash,
         pdf_bytes=pdf_bytes,
@@ -1752,6 +2009,8 @@ async def upload_cloud_lecture(
         existing_lecture=existing_lecture,
         storage_path=storage_path,
         file_size_bytes=file_size_bytes,
+        genai_client=upload_genai_client,
+        is_byok=auth.byok_active,
     )
     if lecture_row is None:
         raise HTTPException(
@@ -1851,8 +2110,7 @@ async def get_cached_lecture_page(
 
     lecture, cached_row = found
     try:
-        cached_resp = _build_response_from_cache(lecture, cached_row)
-        cached_resp.remaining_credits = auth.remaining_credits
+        cached_resp = _build_response_from_cache(lecture, cached_row, auth=auth)
         return cached_resp
     except (ValidationError, KeyError, ValueError) as exc:
         logger.error("Corrupted cached explained_pages row: %s", exc)
@@ -1886,11 +2144,7 @@ async def explain_cloud_lecture_page(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Supabase cloud library is not configured on the server.",
         )
-    if _genai_client is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server misconfiguration: GEMINI_API_KEY is missing.",
-        )
+    active_genai_client, is_byok = _resolve_genai_client(auth)
 
     req_started = time.perf_counter()
     lecture = await db.get_lecture_by_id(lecture_id, user_id)
@@ -1916,8 +2170,7 @@ async def explain_cloud_lecture_page(
     )
     if cached_row is not None:
         try:
-            cached_response = _build_response_from_cache(lecture, cached_row)
-            cached_response.remaining_credits = auth.remaining_credits
+            cached_response = _build_response_from_cache(lecture, cached_row, auth=auth)
             elapsed_ms = (time.perf_counter() - req_started) * 1000.0
             logger.info(
                 "CLOUD CACHE HIT | user=%s | lecture=%s | page=%d/%d | mode=%s | deep=%s | %.1fms",
@@ -1990,6 +2243,8 @@ async def explain_cloud_lecture_page(
             exclude_page_number=payload.page_number,
             query_source_text=current_page_text,
             match_count=3,
+            genai_client=active_genai_client,
+            is_byok=is_byok,
         )
 
         effective_prev_summary: Optional[str] = (payload.prev_page_summary or "").strip() or None
@@ -2056,6 +2311,8 @@ async def explain_cloud_lecture_page(
             system_prompt=system_prompt,
             user_instruction=user_instruction,
             model_chain=model_chain,
+            genai_client=active_genai_client,
+            is_byok=is_byok,
         )
     except Exception:
         await _refund_credits_safe(auth, deducted)
@@ -2101,6 +2358,9 @@ async def explain_cloud_lecture_page(
         cached=False,
         lecture_id=lecture_id,
         remaining_credits=remaining_credits,
+        is_admin=auth.is_admin,
+        byok_active=auth.byok_active,
+        user_plan=auth.plan,
     )
 
 
@@ -2158,12 +2418,15 @@ async def _generate_plan_with_fallback(
     user_instruction: str,
     model_chain: list[str],
     image_mime_type: str = "image/jpeg",
+    genai_client: Optional[genai.Client] = None,
+    is_byok: bool = False,
 ) -> tuple[LecturePlan, str]:
     """
     Call official google-genai SDK asynchronously across model_chain with transient 503/429
     retries and schema-validation retries, returning (validated_plan, used_model).
     """
-    if _genai_client is None:
+    active_client = genai_client or _genai_client
+    if active_client is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Server misconfiguration: GEMINI_API_KEY is missing.",
@@ -2204,7 +2467,7 @@ async def _generate_plan_with_fallback(
 
         for attempt in range(1, max_attempts_per_model + 1):
             try:
-                response = await _genai_client.aio.models.generate_content(
+                response = await active_client.aio.models.generate_content(
                     model=candidate_model,
                     contents=contents,
                     config=gen_config,
@@ -2243,6 +2506,7 @@ async def _generate_plan_with_fallback(
             except genai_errors.APIError as exc:
                 code = getattr(exc, "code", None)
                 err_str = str(exc)
+                err_lower = err_str.lower()
                 is_transient = (
                     code in (503, 429)
                     or "503" in err_str
@@ -2255,6 +2519,29 @@ async def _generate_plan_with_fallback(
                     else (503 if "503" in err_str else (429 if "429" in err_str else None))
                 )
                 last_failed_model = candidate_model
+
+                if is_byok and (
+                    code in (400, 401, 403)
+                    or "api key" in err_lower
+                    or "api_key_invalid" in err_lower
+                    or "permission" in err_lower
+                ):
+                    logger.warning(
+                        "BYOK Gemini key rejected (code=%s) on model=%s",
+                        code,
+                        candidate_model,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "code": "INVALID_USER_API_KEY",
+                            "detail": (
+                                "مفتاح Gemini API الشخصي غير صالح أو لا يملك الصلاحيات المطلوبة. "
+                                "تحقق من المفتاح في إعدادات BYOK. • "
+                                "Your personal Gemini API key is invalid or lacks permissions."
+                            ),
+                        },
+                    ) from exc
 
                 if code in (401, 403):
                     logger.error(
@@ -2300,18 +2587,33 @@ async def _generate_plan_with_fallback(
                     )
                     break
 
-                logger.error(
-                    "Gemini API error (%s) on model=%s: %s",
-                    code,
-                    candidate_model,
-                    exc,
-                )
+                if is_byok:
+                    logger.error(
+                        "BYOK Gemini API error (%s) on model=%s (%s)",
+                        code,
+                        candidate_model,
+                        type(exc).__name__,
+                    )
+                else:
+                    logger.error(
+                        "Gemini API error (%s) on model=%s: %s",
+                        code,
+                        candidate_model,
+                        exc,
+                    )
                 break
             except Exception as exc:
-                logger.exception(
-                    "Unexpected error while calling Gemini API on model=%s",
-                    candidate_model,
-                )
+                if is_byok:
+                    logger.error(
+                        "Unexpected error while calling BYOK Gemini API on model=%s (%s)",
+                        candidate_model,
+                        type(exc).__name__,
+                    )
+                else:
+                    logger.exception(
+                        "Unexpected error while calling Gemini API on model=%s",
+                        candidate_model,
+                    )
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail="Unexpected error communicating with the AI model.",
@@ -2333,19 +2635,40 @@ async def _generate_plan_with_fallback(
                 detail="AI response failed LecturePlan schema validation across all configured models.",
             ) from last_validation_error
 
-        logger.error(
-            "All models in fallback chain failed (%s) | last_model=%s | last_code=%s | error=%s",
-            " -> ".join(model_chain),
-            last_failed_model,
-            last_error_code,
-            last_api_error,
-        )
+        if is_byok:
+            logger.error(
+                "All BYOK models in fallback chain failed (%s) | last_model=%s | last_code=%s | err_type=%s",
+                " -> ".join(model_chain),
+                last_failed_model,
+                last_error_code,
+                type(last_api_error).__name__,
+            )
+        else:
+            logger.error(
+                "All models in fallback chain failed (%s) | last_model=%s | last_code=%s | error=%s",
+                " -> ".join(model_chain),
+                last_failed_model,
+                last_error_code,
+                last_api_error,
+            )
         if last_error_code == 404:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Configured Gemini model '{last_failed_model}' was not found.",
             ) from last_api_error
         if last_error_code == 429:
+            if is_byok:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail={
+                        "code": "USER_API_KEY_QUOTA",
+                        "detail": (
+                            "مفتاح Gemini API الشخصي وصل إلى حد الاستخدام المؤقت في Google AI Studio. "
+                            "جرّب لاحقاً أو أوقف وضع BYOK. • "
+                            "Your personal Gemini API key hit its Google AI Studio quota."
+                        ),
+                    },
+                ) from last_api_error
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Gemini API rate limit or quota exceeded across all configured models. Please retry shortly.",
@@ -2473,11 +2796,7 @@ async def explain_slide(
     ),
     auth: AuthContext = Depends(resolve_auth_context),
 ) -> ExplainSlideWithAudioResponse:
-    if _genai_client is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server misconfiguration: GEMINI_API_KEY is missing.",
-        )
+    active_genai_client, is_byok = _resolve_genai_client(auth)
 
     # 1. Validate & read uploaded PDF in memory with size limit
     if file.content_type and file.content_type not in (
@@ -2506,8 +2825,11 @@ async def explain_slide(
             )
             if cached_row is not None:
                 try:
-                    cached_response = _build_response_from_cache(existing_lecture, cached_row)
-                    cached_response.remaining_credits = auth.remaining_credits
+                    cached_response = _build_response_from_cache(
+                        existing_lecture,
+                        cached_row,
+                        auth=auth,
+                    )
                     elapsed_ms = (time.perf_counter() - req_started) * 1000.0
                     logger.info(
                         "CACHE HIT | user=%s | lecture=%s | page=%d/%d | mode=%s | deep=%s | %.1fms",
@@ -2563,6 +2885,8 @@ async def explain_slide(
             filename=file.filename or "lecture.pdf",
             user_id=auth.user_id,
             existing_lecture=existing_lecture,
+            genai_client=active_genai_client,
+            is_byok=is_byok,
         )
         # Stage 20: Best-effort cloud PDF storage sync for authenticated users (non-fatal)
         if (
@@ -2600,6 +2924,8 @@ async def explain_slide(
             exclude_page_number=page_number,
             query_source_text=current_page_text,
             match_count=3,
+            genai_client=active_genai_client,
+            is_byok=is_byok,
         )
 
         # 2c. Resolve previous slide summary safely for cross-page continuity (Page > 1)
@@ -2674,6 +3000,8 @@ async def explain_slide(
             system_prompt=system_prompt,
             user_instruction=user_instruction,
             model_chain=model_chain,
+            genai_client=active_genai_client,
+            is_byok=is_byok,
         )
     except Exception:
         # Automatic refund if PDF validation or upstream Gemini generation fails
@@ -2724,6 +3052,9 @@ async def explain_slide(
         cached=False,
         lecture_id=lecture_id,
         remaining_credits=remaining_credits,
+        is_admin=auth.is_admin,
+        byok_active=auth.byok_active,
+        user_plan=auth.plan,
     )
 
 
@@ -2736,11 +3067,7 @@ async def ask_slide_question(
     payload: AskSlideRequest,
     auth: AuthContext = Depends(resolve_auth_context),
 ) -> ExplainSlideWithAudioResponse:
-    if _genai_client is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server misconfiguration: GEMINI_API_KEY is missing.",
-        )
+    active_genai_client, is_byok = _resolve_genai_client(auth)
 
     cleaned_question = payload.question.strip()
     if not cleaned_question:
@@ -2791,6 +3118,8 @@ async def ask_slide_question(
                     exclude_page_number=0,  # Search across ALL pages of the lecture
                     query_source_text=cleaned_question,
                     match_count=4,
+                    genai_client=active_genai_client,
+                    is_byok=is_byok,
                 )
 
         # Without an image, force whiteboard mode so Gemini never emits pdf_highlight coordinates
@@ -2832,6 +3161,8 @@ async def ask_slide_question(
             system_prompt=system_prompt,
             user_instruction=user_instruction,
             model_chain=model_chain,
+            genai_client=active_genai_client,
+            is_byok=is_byok,
         )
     except Exception:
         await _refund_credits_safe(auth, deducted)
@@ -2869,6 +3200,9 @@ async def ask_slide_question(
         cached=False,
         lecture_id=payload.lecture_id if auth.is_authenticated else None,
         remaining_credits=remaining_credits,
+        is_admin=auth.is_admin,
+        byok_active=auth.byok_active,
+        user_plan=auth.plan,
     )
 
 
@@ -2910,13 +3244,18 @@ def _extract_grounding_sources(response: Any, max_sources: int = 5) -> list[str]
     return sources
 
 
-async def _ground_question_with_search(question: str) -> tuple[str, list[str]]:
+async def _ground_question_with_search(
+    question: str,
+    genai_client: Optional[genai.Client] = None,
+    is_byok: bool = False,
+) -> tuple[str, list[str]]:
     """
     Stage 1 Web Source Grounding using active Gemini 3.x models with GoogleSearch().
     Fails open gracefully to ('', []) on 429 quota limits, timeouts, or upstream errors
     so /api/ask-free always completes cleanly.
     """
-    if _genai_client is None:
+    active_client = genai_client or _genai_client
+    if active_client is None:
         return "", []
 
     search_chain: list[str] = []
@@ -2939,7 +3278,7 @@ async def _ground_question_with_search(question: str) -> tuple[str, list[str]]:
     for model_name in search_chain:
         try:
             resp = await asyncio.wait_for(
-                _genai_client.aio.models.generate_content(
+                active_client.aio.models.generate_content(
                     model=model_name,
                     contents=[grounding_prompt],
                     config=gen_config,
@@ -2960,7 +3299,7 @@ async def _ground_question_with_search(question: str) -> tuple[str, list[str]]:
             logger.warning(
                 "Search grounding skipped on model=%s (failing open gracefully): %s",
                 model_name,
-                str(exc)[:180],
+                type(exc).__name__ if is_byok else str(exc)[:180],
             )
             continue
 
@@ -2976,11 +3315,7 @@ async def ask_free_question(
     payload: FreeAskRequest,
     auth: AuthContext = Depends(resolve_auth_context),
 ) -> ExplainSlideWithAudioResponse:
-    if _genai_client is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server misconfiguration: GEMINI_API_KEY is missing.",
-        )
+    active_genai_client, is_byok = _resolve_genai_client(auth)
 
     cleaned_question = payload.question.strip()
     if not cleaned_question:
@@ -2998,7 +3333,11 @@ async def ask_free_question(
         grounded_facts = ""
         sources: list[str] = []
         if payload.search_sources:
-            grounded_facts, sources = await _ground_question_with_search(cleaned_question)
+            grounded_facts, sources = await _ground_question_with_search(
+                cleaned_question,
+                genai_client=active_genai_client,
+                is_byok=is_byok,
+            )
 
         # Stage 2: Structured LecturePlan generation in strict whiteboard-only zero-wipe mode
         is_followup = bool(payload.history)
@@ -3033,6 +3372,8 @@ async def ask_free_question(
             system_prompt=system_prompt,
             user_instruction=user_instruction,
             model_chain=model_chain,
+            genai_client=active_genai_client,
+            is_byok=is_byok,
         )
     except Exception:
         await _refund_credits_safe(auth, deducted)
@@ -3089,6 +3430,9 @@ async def ask_free_question(
         cached=False,
         lecture_id=None,
         remaining_credits=remaining_credits,
+        is_admin=auth.is_admin,
+        byok_active=auth.byok_active,
+        user_plan=auth.plan,
     )
 
 
@@ -3115,11 +3459,7 @@ async def ask_image_question(
     language: Literal["ar", "en", "auto"] = Form(default="ar"),
     auth: AuthContext = Depends(resolve_auth_context),
 ) -> ExplainSlideWithAudioResponse:
-    if _genai_client is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server misconfiguration: GEMINI_API_KEY is missing.",
-        )
+    active_genai_client, is_byok = _resolve_genai_client(auth)
 
     if file.content_type:
         norm_ct = file.content_type.lower().split(";")[0].strip()
@@ -3176,6 +3516,8 @@ async def ask_image_question(
             system_prompt=system_prompt,
             user_instruction=user_instruction,
             model_chain=model_chain,
+            genai_client=active_genai_client,
+            is_byok=is_byok,
         )
     except Exception:
         await _refund_credits_safe(auth, deducted)
@@ -3208,6 +3550,9 @@ async def ask_image_question(
         cached=False,
         lecture_id=None,
         remaining_credits=remaining_credits,
+        is_admin=auth.is_admin,
+        byok_active=auth.byok_active,
+        user_plan=auth.plan,
     )
 
 

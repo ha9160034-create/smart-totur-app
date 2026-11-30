@@ -544,3 +544,25 @@ class BoardSessionListResponse(BaseModel):
     supabase_configured: bool = False
 
 
+# ---------------------------------------------------------------------------
+# Stage 21: Lawh Pro Activation Code Redemption Schemas
+# ---------------------------------------------------------------------------
+class RedeemCodeRequest(BaseModel):
+    """Request payload for redeeming a Lawh Pro activation code."""
+    code: str = Field(
+        ...,
+        min_length=6,
+        max_length=64,
+        description="Lawh Pro activation code.",
+    )
+
+
+class RedeemCodeResponse(BaseModel):
+    """Response payload returned after redeeming a Lawh Pro activation code."""
+    success: bool
+    plan: Literal["free", "pro"]
+    pro_expires_at: Optional[str] = None
+    message: str
+
+
+

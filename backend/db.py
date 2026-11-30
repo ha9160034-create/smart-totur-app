@@ -1,5 +1,6 @@
 import asyncio
 from collections import OrderedDict
+import hashlib
 import logging
 import os
 import time
@@ -15,6 +16,13 @@ CREDITS_RESET_WINDOW = timedelta(hours=24)
 USER_PDFS_BUCKET = "user-pdfs"
 MAX_USER_LECTURES = 50
 MAX_USER_SESSIONS = 100
+
+_PROFILE_SELECT_V2 = (
+    "id, email, daily_credits, credits_reset_at, plan, pro_expires_at"
+)
+_PROFILE_SELECT_V1 = (
+    "id, email, daily_credits, credits_reset_at"
+)
 
 _LECTURE_SELECT_V2 = (
     "id, user_id, file_hash, title, total_pages, storage_path, file_size_bytes, created_at"
@@ -165,6 +173,37 @@ def _parse_iso_dt(value: Any) -> Optional[datetime]:
         return None
 
 
+def hash_activation_code(code: str) -> str:
+    """Normalize (strip + uppercase) and SHA-256 hash an activation code for DB lookup."""
+    return hashlib.sha256((code or "").strip().upper().encode("utf-8")).hexdigest()
+
+
+def _resolve_effective_plan(
+    raw_plan: Any,
+    pro_expires_at: Any,
+    now: Optional[datetime] = None,
+) -> tuple[str, Optional[str]]:
+    """
+    Resolve effective plan ('free' | 'pro') and normalized pro_expires_at ISO string.
+    Returns ('pro', iso_str) strictly when raw_plan == 'pro' and pro_expires_at > now.
+    """
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+    dt = _parse_iso_dt(pro_expires_at)
+    if dt is not None:
+        pro_expires_str: Optional[str] = dt.isoformat()
+    elif isinstance(pro_expires_at, str) and pro_expires_at.strip():
+        pro_expires_str = pro_expires_at.strip()
+    else:
+        pro_expires_str = None
+
+    if str(raw_plan or "").strip().lower() == "pro" and dt is not None and dt > ref_now:
+        return "pro", pro_expires_str
+    return "free", pro_expires_str
+
+
 def _clamp_credits(value: Any, max_credits: int) -> int:
     try:
         parsed = int(0 if value is None else value)
@@ -216,7 +255,8 @@ async def get_or_reset_user_profile(
     """
     Fetch or auto-provision public.profiles for user_id, resetting daily_credits to
     max_daily_credits whenever >= 24h have elapsed since credits_reset_at.
-    Clamps daily_credits to [0, max_daily_credits] on read.
+    Clamps daily_credits to [0, max_daily_credits] on read and resolves effective
+    subscription tier ('free' | 'pro') against pro_expires_at.
     Falls back cleanly to locked, bounded in-memory tracking if Postgres isn't ready.
     """
     now = datetime.now(timezone.utc)
@@ -232,6 +272,8 @@ async def get_or_reset_user_profile(
                     "email": email,
                     "daily_credits": max_cap,
                     "credits_reset_at": now_iso,
+                    "plan": "free",
+                    "pro_expires_at": None,
                 }
                 _mem_profiles.set(user_id, dict(prof))
                 return dict(prof)
@@ -244,6 +286,11 @@ async def get_or_reset_user_profile(
                 prof["daily_credits"] = _clamp_credits(prof.get("daily_credits"), max_cap)
             if email and not prof.get("email"):
                 prof["email"] = email
+            effective_plan, pro_expires_at_iso = _resolve_effective_plan(
+                prof.get("plan"), prof.get("pro_expires_at"), now=now
+            )
+            prof["plan"] = effective_plan
+            prof["pro_expires_at"] = pro_expires_at_iso
             _mem_profiles.set(user_id, dict(prof))
             return prof
 
@@ -251,14 +298,21 @@ async def get_or_reset_user_profile(
         return await _mem_get_or_reset()
 
     def _sync() -> dict[str, Any]:
-        resp = (
-            _supabase_client.table("profiles")
-            .select("id, email, daily_credits, credits_reset_at")
-            .eq("id", user_id)
-            .limit(1)
-            .execute()
-        )
-        rows = resp.data or []
+        resp = None
+        for cols in (_PROFILE_SELECT_V2, _PROFILE_SELECT_V1):
+            try:
+                resp = (
+                    _supabase_client.table("profiles")
+                    .select(cols)
+                    .eq("id", user_id)
+                    .limit(1)
+                    .execute()
+                )
+                break
+            except Exception:
+                if cols == _PROFILE_SELECT_V1:
+                    raise
+        rows = (resp.data if resp is not None else None) or []
         if not rows:
             new_row = {
                 "id": user_id,
@@ -275,6 +329,8 @@ async def get_or_reset_user_profile(
                 "email": email,
                 "daily_credits": max_cap,
                 "credits_reset_at": now_iso,
+                "plan": "free",
+                "pro_expires_at": None,
             }
 
         row = dict(rows[0])
@@ -298,11 +354,17 @@ async def get_or_reset_user_profile(
             row["credits_reset_at"] = now_iso
             if email:
                 row["email"] = email
+
+        effective_plan, pro_expires_at_iso = _resolve_effective_plan(
+            row.get("plan"), row.get("pro_expires_at"), now=now
+        )
         return {
             "id": user_id,
             "email": row.get("email") or email,
             "daily_credits": _clamp_credits(row.get("daily_credits"), max_cap),
             "credits_reset_at": row.get("credits_reset_at") or now_iso,
+            "plan": effective_plan,
+            "pro_expires_at": pro_expires_at_iso,
         }
 
     try:
@@ -313,6 +375,101 @@ async def get_or_reset_user_profile(
     except Exception as exc:
         logger.warning("Supabase profiles lookup failed (using memory fallback): %s", exc)
         return await _mem_get_or_reset()
+
+
+async def redeem_activation_code(
+    code: str,
+    user_id: str,
+    email: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Atomically redeem a hashed activation code via Postgres RPC `redeem_activation_code`.
+    Never logs raw activation codes. Updates `_mem_profiles` cache on success.
+    """
+    if _supabase_client is None or not user_id:
+        return {
+            "success": False,
+            "status_code": "SERVICE_UNAVAILABLE",
+            "plan": "free",
+            "pro_expires_at": None,
+        }
+
+    if not isinstance(code, str) or not code.strip():
+        return {
+            "success": False,
+            "status_code": "INVALID_CODE",
+            "plan": "free",
+            "pro_expires_at": None,
+        }
+
+    code_hash = hash_activation_code(code)
+
+    def _rpc() -> dict[str, Any]:
+        resp = _supabase_client.rpc(
+            "redeem_activation_code",
+            {
+                "p_code_hash": code_hash,
+                "p_user_id": user_id,
+                "p_email": email,
+            },
+        ).execute()
+        row = _extract_rpc_row(resp.data)
+        if row is None or "success" not in row or "status_code" not in row:
+            raise ValueError(f"Unexpected redeem_activation_code RPC payload: {resp.data!r}")
+
+        success = bool(row.get("success"))
+        status_code = str(row.get("status_code") or ("OK" if success else "INVALID_CODE"))
+
+        raw_expires = row.get("pro_expires_at")
+        parsed_expires = _parse_iso_dt(raw_expires)
+        if parsed_expires is not None:
+            pro_expires_str: Optional[str] = parsed_expires.isoformat()
+        elif isinstance(raw_expires, str) and raw_expires.strip():
+            pro_expires_str = raw_expires.strip()
+        else:
+            pro_expires_str = None
+
+        raw_plan = str(row.get("plan") or "free").strip().lower()
+        resolved_plan = "pro" if (success and raw_plan == "pro") else "free"
+        return {
+            "success": success,
+            "status_code": status_code,
+            "plan": resolved_plan,
+            "pro_expires_at": pro_expires_str if success else None,
+        }
+
+    try:
+        result = await asyncio.to_thread(_rpc)
+    except Exception as exc:
+        logger.warning("Supabase redeem_activation_code RPC failed: %s", exc)
+        return {
+            "success": False,
+            "status_code": "SERVICE_UNAVAILABLE",
+            "plan": "free",
+            "pro_expires_at": None,
+        }
+
+    if result["success"]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        async with _mem_lock:
+            existing = _mem_profiles.get(user_id)
+            if isinstance(existing, dict):
+                prof_snapshot = dict(existing)
+            else:
+                prof_snapshot = {
+                    "id": user_id,
+                    "email": email,
+                    "daily_credits": DEFAULT_DAILY_CREDITS,
+                    "credits_reset_at": now_iso,
+                }
+            prof_snapshot["id"] = user_id
+            if email and not prof_snapshot.get("email"):
+                prof_snapshot["email"] = email
+            prof_snapshot["plan"] = result["plan"]
+            prof_snapshot["pro_expires_at"] = result["pro_expires_at"]
+            _mem_profiles.set(user_id, prof_snapshot)
+
+    return result
 
 
 async def update_user_credits(
@@ -370,6 +527,8 @@ async def consume_user_credits(
                     "email": email,
                     "daily_credits": max_cap,
                     "credits_reset_at": now_iso,
+                    "plan": "free",
+                    "pro_expires_at": None,
                 }
             else:
                 prof = dict(prof)
