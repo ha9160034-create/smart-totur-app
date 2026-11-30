@@ -1,8 +1,10 @@
 import asyncio
 import base64
+from collections import OrderedDict, deque
 import hashlib
 import hmac
 import logging
+import math
 import os
 import re
 import time
@@ -57,6 +59,30 @@ PDF_RENDER_DPI: int = max(150, min(200, int(os.getenv("PDF_RENDER_DPI", "160")))
 MAX_PDF_SIZE_MB: int = max(1, int(os.getenv("MAX_PDF_SIZE_MB", "25")))
 MAX_PDF_SIZE_BYTES: int = MAX_PDF_SIZE_MB * 1024 * 1024
 MAX_RENDER_DIM_PX: int = max(1024, int(os.getenv("MAX_RENDER_DIM_PX", "2048")))
+MAX_INDEXED_PAGES: int = max(1, int(os.getenv("MAX_INDEXED_PAGES", "200")))
+MAX_CHUNKS_PER_LECTURE: int = max(10, int(os.getenv("MAX_CHUNKS_PER_LECTURE", "600")))
+MAX_INDEXED_CHARS_PER_PAGE: int = 12_000
+
+# Stage 19 Security Hardening: Proxy-Aware IP Attribution, Guest Caps & Sliding-Window Rate Limits
+_raw_trusted_proxy_hops = os.getenv("TRUSTED_PROXY_HOPS")
+if _raw_trusted_proxy_hops is None or not _raw_trusted_proxy_hops.strip():
+    TRUSTED_PROXY_HOPS: int = (
+        1
+        if (
+            os.getenv("RAILWAY_ENVIRONMENT", "").strip()
+            or os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+        )
+        else 0
+    )
+else:
+    TRUSTED_PROXY_HOPS = max(0, int(_raw_trusted_proxy_hops.strip()))
+
+GUEST_IP_MAX_CREDITS: int = max(
+    db.DEFAULT_GUEST_CREDITS,
+    int(os.getenv("GUEST_IP_MAX_CREDITS", str(db.DEFAULT_GUEST_CREDITS))),
+)
+PDF_INFO_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("PDF_INFO_RATE_LIMIT_PER_MIN", "20")))
+GUEST_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("GUEST_RATE_LIMIT_PER_MIN", "15")))
 
 # Bilingual TTS Configuration:
 # Primary (optional): Google Cloud TTS Chirp 3 HD — disabled by default unless GOOGLE_TTS_API_KEY is explicitly set separately from GEMINI_API_KEY
@@ -253,7 +279,8 @@ def _extract_all_pdf_pages_in_memory(
     fallback_title: str,
 ) -> tuple[str, int, dict[int, str]]:
     """
-    Extract document title, total page count, and per-page text across all pages in memory.
+    Extract document title, total page count, and per-page text across pages in memory
+    (bounded by MAX_INDEXED_PAGES and MAX_INDEXED_CHARS_PER_PAGE).
     Runs in a worker thread only when indexing a brand-new PDF.
     """
     with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
@@ -267,10 +294,21 @@ def _extract_all_pdf_pages_in_memory(
         clean_fallback = os.path.splitext(os.path.basename(fallback_title or "lecture.pdf"))[0].strip()
         title = meta_title if len(meta_title) >= 3 else (clean_fallback or "Untitled Lecture")
 
+        pages_to_index = min(total_pages, MAX_INDEXED_PAGES)
+        if total_pages > MAX_INDEXED_PAGES:
+            logger.info(
+                "PDF '%s' has %d pages; capping full-text extraction to first %d pages.",
+                title,
+                total_pages,
+                MAX_INDEXED_PAGES,
+            )
+
         page_texts: dict[int, str] = {}
-        for idx in range(total_pages):
+        for idx in range(pages_to_index):
             txt = (doc.load_page(idx).get_text("text") or "").strip()
             if txt:
+                if len(txt) > MAX_INDEXED_CHARS_PER_PAGE:
+                    txt = txt[:MAX_INDEXED_CHARS_PER_PAGE]
                 page_texts[idx + 1] = txt
 
     return title, total_pages, page_texts
@@ -546,10 +584,70 @@ class MeResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Stage 18: Supabase Bearer JWT Verification, Credits & Guest Trial Guard
+# Stage 18/19: Supabase Bearer JWT Verification, Hardened Credits, & Rate Limiting
 # ---------------------------------------------------------------------------
 CREDIT_COST_TEXT = 1
 CREDIT_COST_PDF_EXPLAIN = 2
+
+
+class _BoundedRateLimiter:
+    """In-memory bounded sliding-window rate limiter backed by OrderedDict."""
+
+    def __init__(
+        self,
+        max_requests: int,
+        window_sec: float = 60.0,
+        max_keys: int = 4096,
+    ) -> None:
+        self.max_requests = max(1, int(max_requests))
+        self.window_sec = max(1.0, float(window_sec))
+        self.max_keys = max(1, int(max_keys))
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def check_and_record(self, key: str) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds) for the sliding window."""
+        now = time.monotonic()
+        cutoff = now - self.window_sec
+        bucket = self._buckets.get(key)
+        if bucket is not None:
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            self._buckets.move_to_end(key)
+        else:
+            bucket = deque()
+            self._buckets[key] = bucket
+            while len(self._buckets) > self.max_keys:
+                self._buckets.popitem(last=False)
+
+        if len(bucket) >= self.max_requests:
+            oldest = bucket[0]
+            retry_after = max(1, int(math.ceil(self.window_sec - (now - oldest))))
+            return False, retry_after
+
+        bucket.append(now)
+        return True, 0
+
+
+_pdf_info_rate_limiter = _BoundedRateLimiter(
+    max_requests=PDF_INFO_RATE_LIMIT_PER_MIN,
+    window_sec=60.0,
+    max_keys=4096,
+)
+_guest_rate_limiter = _BoundedRateLimiter(
+    max_requests=GUEST_RATE_LIMIT_PER_MIN,
+    window_sec=60.0,
+    max_keys=4096,
+)
+
+
+def _enforce_rate_limit(limiter: _BoundedRateLimiter, key: str, detail: str) -> None:
+    allowed, retry_after = limiter.check_and_record(key)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=detail,
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 @dataclass
@@ -561,6 +659,9 @@ class AuthContext:
     remaining_credits: int
     max_credits: int
     credits_reset_at: Optional[str] = None
+    guest_ip_key: Optional[str] = None
+    guest_dev_key: Optional[str] = None
+    client_ip: str = "unknown"
 
 
 async def _verify_supabase_jwt(token: str) -> Optional[dict[str, Any]]:
@@ -596,25 +697,47 @@ async def _verify_supabase_jwt(token: str) -> Optional[dict[str, Any]]:
         return None
 
 
-def _extract_guest_id(request: Request) -> str:
+def _extract_verified_client_ip(request: Request) -> str:
+    """
+    Extract verified client IP respecting TRUSTED_PROXY_HOPS.
+    When TRUSTED_PROXY_HOPS > 0, takes the rightmost proxy-appended entry
+    `parts[-TRUSTED_PROXY_HOPS]` (never client-spoofable `parts[0]`).
+    """
+    if TRUSTED_PROXY_HOPS > 0:
+        raw_xff = request.headers.get("X-Forwarded-For") or ""
+        parts = [entry.strip() for entry in raw_xff.split(",") if entry.strip()]
+        if len(parts) >= TRUSTED_PROXY_HOPS:
+            return parts[-TRUSTED_PROXY_HOPS]
+    return request.client.host if request.client and request.client.host else "unknown"
+
+
+def _extract_guest_keys(request: Request) -> tuple[str, Optional[str], str]:
+    """
+    Derive mandatory server-verified IP attribution key plus optional validated X-Guest-Id key.
+    Returns (ip_key, dev_key, client_ip).
+    """
+    client_ip = _extract_verified_client_ip(request)
+    ip_hash = hashlib.sha256(f"lawh-guest:{client_ip}".encode("utf-8")).hexdigest()[:24]
+    ip_key = f"ip:{ip_hash}"
+
+    dev_key: Optional[str] = None
     raw_guest = (request.headers.get("X-Guest-Id") or "").strip()
     if raw_guest:
         cleaned = re.sub(r"[^A-Za-z0-9_\-:.]", "", raw_guest)[:64]
-        if cleaned:
-            return f"dev:{cleaned}"
-    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    client_ip = forwarded or (request.client.host if request.client else "unknown")
-    ip_hash = hashlib.sha256(f"lawh-guest:{client_ip}".encode("utf-8")).hexdigest()[:24]
-    return f"ip:{ip_hash}"
+        if len(cleaned) >= 8:
+            dev_key = f"dev:{cleaned}"
+
+    return ip_key, dev_key, client_ip
 
 
 async def resolve_auth_context(request: Request) -> AuthContext:
     """
     Resolve caller identity from Authorization: Bearer <jwt> (authenticated user)
-    or X-Guest-Id / client IP (guest trial mode with 3 free credits).
+    or verified client IP + optional X-Guest-Id (guest trial mode with 3 free credits).
     """
     auth_header = (request.headers.get("Authorization") or "").strip()
     if auth_header.lower().startswith("bearer "):
+        client_ip = _extract_verified_client_ip(request)
         token = auth_header[7:].strip()
         user_info = await _verify_supabase_jwt(token)
         if user_info is None:
@@ -640,27 +763,35 @@ async def resolve_auth_context(request: Request) -> AuthContext:
             remaining_credits=int(profile.get("daily_credits") or 0),
             max_credits=db.DEFAULT_DAILY_CREDITS,
             credits_reset_at=profile.get("credits_reset_at"),
+            guest_ip_key=None,
+            guest_dev_key=None,
+            client_ip=client_ip,
         )
 
-    guest_id = _extract_guest_id(request)
+    ip_key, dev_key, client_ip = _extract_guest_keys(request)
     remaining = await db.get_guest_trial_remaining(
-        guest_id=guest_id,
-        max_credits=db.DEFAULT_GUEST_CREDITS,
+        ip_key=ip_key,
+        dev_key=dev_key,
+        max_ip_credits=GUEST_IP_MAX_CREDITS,
+        max_dev_credits=db.DEFAULT_GUEST_CREDITS,
     )
     return AuthContext(
         is_authenticated=False,
         user_id=None,
         email=None,
-        guest_id=guest_id,
+        guest_id=ip_key,
         remaining_credits=remaining,
         max_credits=db.DEFAULT_GUEST_CREDITS,
         credits_reset_at=None,
+        guest_ip_key=ip_key,
+        guest_dev_key=dev_key,
+        client_ip=client_ip,
     )
 
 
 async def _consume_credits_or_raise(auth: AuthContext, cost: int) -> tuple[int, int]:
     """
-    Validate and deduct credits for authenticated users (15/day) or guests (3 trial).
+    Atomically validate and deduct credits for authenticated users (15/day) or guests (3 trial).
     Raises structured AUTH_REQUIRED (401) for exhausted guests or INSUFFICIENT_CREDITS (402)
     for signed-in users without enough daily credits.
     Returns (new_remaining_credits, deducted_cost).
@@ -678,66 +809,79 @@ async def _consume_credits_or_raise(auth: AuthContext, cost: int) -> tuple[int, 
         return auth.remaining_credits, 0
 
     if auth.is_authenticated and auth.user_id:
-        if auth.remaining_credits < cost:
+        allowed, new_rem, reset_at = await db.consume_user_credits(
+            user_id=auth.user_id,
+            cost=cost,
+            email=auth.email,
+            max_daily_credits=auth.max_credits,
+        )
+        auth.remaining_credits = new_rem
+        if reset_at is not None:
+            auth.credits_reset_at = reset_at
+        if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_402_PAYMENT_REQUIRED,
                 detail={
                     "code": "INSUFFICIENT_CREDITS",
-                    "detail": f"رصيدك اليومي المتبقي ({auth.remaining_credits}) لا يكفي لهذه العملية ({cost} رصيد). يتجدد رصيدك تلقائياً إلى 15 رصيد كل 24 ساعة.",
-                    "remaining_credits": auth.remaining_credits,
+                    "detail": f"رصيدك اليومي المتبقي ({new_rem}) لا يكفي لهذه العملية ({cost} رصيد). يتجدد رصيدك تلقائياً إلى 15 رصيد كل 24 ساعة.",
+                    "remaining_credits": new_rem,
                     "required_credits": cost,
                     "credits_reset_at": auth.credits_reset_at,
                 },
             )
-        new_remaining = await db.update_user_credits(
-            user_id=auth.user_id,
-            new_credits=auth.remaining_credits - cost,
-            max_daily_credits=auth.max_credits,
-        )
-        auth.remaining_credits = new_remaining
-        return new_remaining, cost
+        return new_rem, cost
 
-    # Guest mode: enforce 3-credit trial cap and return AUTH_REQUIRED when exhausted
-    if auth.remaining_credits < cost:
+    # Guest mode: enforce per-IP sliding-window rate limit before atomic dual-key trial deduction
+    _enforce_rate_limit(
+        _guest_rate_limiter,
+        auth.client_ip,
+        "Too many guest requests. Please wait a moment or sign in for 15 daily credits.",
+    )
+    ip_key = auth.guest_ip_key or auth.guest_id or "ip:unknown"
+    allowed, new_rem = await db.consume_guest_credits(
+        ip_key=ip_key,
+        dev_key=auth.guest_dev_key,
+        cost=cost,
+        max_ip_credits=GUEST_IP_MAX_CREDITS,
+        max_dev_credits=db.DEFAULT_GUEST_CREDITS,
+    )
+    auth.remaining_credits = new_rem
+    if not allowed:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={
                 "code": "AUTH_REQUIRED",
                 "detail": "انتهت محاولات التجربة المجانية (3 رصيد). سجّل دخولك مجاناً لفتح 15 رصيد يومي وحفظ ملفاتك السحابية.",
-                "remaining_credits": auth.remaining_credits,
+                "remaining_credits": new_rem,
                 "required_credits": cost,
             },
         )
-    used_now = (auth.max_credits - auth.remaining_credits) + cost
-    new_remaining = await db.set_guest_trial_used(
-        guest_id=auth.guest_id or "guest",
-        credits_used=used_now,
-        max_credits=auth.max_credits,
-    )
-    auth.remaining_credits = new_remaining
-    return new_remaining, cost
+    return new_rem, cost if cost > 0 else 0
 
 
 async def _refund_credits_safe(auth: AuthContext, amount: int) -> None:
-    """Refund deducted credits if an upstream Gemini generation error occurs."""
+    """Atomically refund deducted credits if an upstream PDF or Gemini generation error occurs."""
     if amount <= 0:
         return
     try:
         if auth.is_authenticated and auth.user_id:
-            restored = await db.update_user_credits(
+            restored = await db.refund_user_credits(
                 user_id=auth.user_id,
-                new_credits=auth.remaining_credits + amount,
+                amount=amount,
                 max_daily_credits=auth.max_credits,
             )
             auth.remaining_credits = restored
-        elif auth.guest_id:
-            used_now = max(0, (auth.max_credits - auth.remaining_credits) - amount)
-            restored = await db.set_guest_trial_used(
-                guest_id=auth.guest_id,
-                credits_used=used_now,
-                max_credits=auth.max_credits,
-            )
-            auth.remaining_credits = restored
+        else:
+            ip_key = auth.guest_ip_key or auth.guest_id
+            if ip_key:
+                restored = await db.refund_guest_credits(
+                    ip_key=ip_key,
+                    dev_key=auth.guest_dev_key,
+                    amount=amount,
+                    max_ip_credits=GUEST_IP_MAX_CREDITS,
+                    max_dev_credits=db.DEFAULT_GUEST_CREDITS,
+                )
+                auth.remaining_credits = restored
     except Exception as exc:
         logger.warning("Credit refund failed safely: %s", exc)
 
@@ -767,6 +911,7 @@ class RecentLecturesResponse(BaseModel):
 class AskSlideRequest(BaseModel):
     lecture_id: Optional[str] = Field(
         default=None,
+        max_length=64,
         description="Supabase UUID of the indexed lecture (for cached slide image + full-document RAG).",
     )
     page_number: int = Field(..., ge=1, description="Active 1-based page number.")
@@ -777,6 +922,7 @@ class AskSlideRequest(BaseModel):
     )
     current_plan_context: Optional[str] = Field(
         default=None,
+        max_length=2500,
         description="Optional summary of the active slide's explanation for conversational continuity.",
     )
 
@@ -851,10 +997,28 @@ async def _ensure_lecture_indexed(
     if lecture is None:
         return None
 
-    # Build chunks across all pages with extractable text
+    # Build chunks across indexed pages with extractable text (capped at MAX_CHUNKS_PER_LECTURE)
     raw_chunks: list[dict[str, Any]] = []
+    truncated_chunks = False
     for p_num in sorted(page_texts.keys()):
-        raw_chunks.extend(_chunk_page_text(p_num, page_texts[p_num]))
+        page_chunks = _chunk_page_text(p_num, page_texts[p_num])
+        remaining_slots = MAX_CHUNKS_PER_LECTURE - len(raw_chunks)
+        if remaining_slots <= 0:
+            truncated_chunks = True
+            break
+        if len(page_chunks) > remaining_slots:
+            raw_chunks.extend(page_chunks[:remaining_slots])
+            truncated_chunks = True
+            break
+        raw_chunks.extend(page_chunks)
+
+    if truncated_chunks:
+        logger.info(
+            "Capped lecture '%s' (%d pages) RAG chunks to MAX_CHUNKS_PER_LECTURE=%d.",
+            lecture["title"],
+            total_pages,
+            MAX_CHUNKS_PER_LECTURE,
+        )
 
     if not raw_chunks:
         logger.info(
@@ -992,17 +1156,18 @@ async def _synthesize_google_chirp_b64(text: str) -> Optional[str]:
     }
 
     try:
+        tts_headers = {"X-Goog-Api-Key": GOOGLE_TTS_API_KEY}
         if _http_client is not None:
             resp = await _http_client.post(
                 GOOGLE_TTS_ENDPOINT,
-                params={"key": GOOGLE_TTS_API_KEY},
+                headers=tts_headers,
                 json=payload,
             )
         else:
             async with httpx.AsyncClient(timeout=TTS_TIMEOUT_SEC) as client:
                 resp = await client.post(
                     GOOGLE_TTS_ENDPOINT,
-                    params={"key": GOOGLE_TTS_API_KEY},
+                    headers=tts_headers,
                     json=payload,
                 )
 
@@ -1024,7 +1189,7 @@ async def _synthesize_google_chirp_b64(text: str) -> Optional[str]:
         logger.warning(
             "Google Cloud TTS Chirp 3 HD request failed (falling back to edge-tts %s): %s",
             TTS_VOICE,
-            exc,
+            type(exc).__name__,
         )
         return None
 
@@ -1328,25 +1493,8 @@ async def _synthesize_plan_audio(plan: LecturePlan) -> list[StepAudioPayload]:
 # Routes
 # ---------------------------------------------------------------------------
 @app.get("/health")
-async def health_check() -> dict[str, object]:
-    return {
-        "status": "ok",
-        "gemini_configured": _genai_client is not None,
-        "supabase_configured": db.is_configured(),
-        "auth_required": bool(APP_API_KEY),
-        "fast_model": FAST_TUTOR_MODEL,
-        "deep_model": DEEP_TUTOR_MODEL,
-        "fallback_model": FALLBACK_TUTOR_MODEL,
-        "embedding_model": EMBEDDING_MODEL,
-        "pdf_render_dpi": PDF_RENDER_DPI,
-        "google_tts_enabled": GOOGLE_TTS_ENABLED,
-        "tts_primary": GOOGLE_TTS_VOICE if GOOGLE_TTS_ENABLED else EDGE_TTS_VOICE,
-        "tts_en_voice": EDGE_TTS_EN_VOICE,
-        "tts_fallback": EDGE_TTS_VOICE,
-        "edge_tts_rate": EDGE_TTS_RATE,
-        "edge_tts_en_rate": EDGE_TTS_EN_RATE,
-        "tts_voice": GOOGLE_TTS_VOICE if GOOGLE_TTS_ENABLED else f"{EDGE_TTS_VOICE}+{EDGE_TTS_EN_VOICE}",
-    }
+async def health_check() -> dict[str, str]:
+    return {"status": "ok"}
 
 
 @app.get(
@@ -1703,6 +1851,12 @@ async def inspect_pdf_info(
     file: UploadFile = File(..., description="Lecture PDF file"),
     auth: AuthContext = Depends(resolve_auth_context),
 ) -> PdfInfoResponse:
+    _enforce_rate_limit(
+        _pdf_info_rate_limiter,
+        auth.client_ip,
+        "Too many PDF inspection requests. Please wait a moment and try again.",
+    )
+
     # Gate exhausted guests cleanly (0 credit cost) so mobile opens AuthModal immediately
     await _consume_credits_or_raise(auth, cost=0)
 
@@ -1715,34 +1869,33 @@ async def inspect_pdf_info(
             detail=f"Unsupported file type '{file.content_type}'. Please upload a PDF file.",
         )
 
-    pdf_bytes = await file.read()
-    if not pdf_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded PDF file is empty.",
-        )
-    if len(pdf_bytes) > MAX_PDF_SIZE_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"PDF exceeds maximum size limit of {MAX_PDF_SIZE_MB} MB.",
-        )
+    pdf_bytes = await _read_upload_bounded(file, MAX_PDF_SIZE_BYTES)
 
     def _read_meta(raw: bytes, fname: str) -> tuple[int, str]:
-        try:
-            with fitz.open(stream=raw, filetype="pdf") as doc:
-                count = max(1, int(len(doc)))
-                meta_title = str((doc.metadata or {}).get("title") or "").strip()
-                clean_title = meta_title or fname or "Lecture.pdf"
-                return count, clean_title
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Could not read PDF file: {exc}",
-            ) from exc
+        with fitz.open(stream=raw, filetype="pdf") as doc:
+            if doc.needs_pass:
+                raise PdfEncryptedError("PDF is password-protected and cannot be read.")
+            count = max(1, int(len(doc)))
+            meta_title = str((doc.metadata or {}).get("title") or "").strip()
+            clean_title = meta_title or fname or "Lecture.pdf"
+            return count, clean_title
 
-    total_pages, title = await asyncio.to_thread(
-        _read_meta, pdf_bytes, file.filename or "Lecture.pdf"
-    )
+    try:
+        total_pages, title = await asyncio.to_thread(
+            _read_meta, pdf_bytes, file.filename or "Lecture.pdf"
+        )
+    except PdfEncryptedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.warning("Failed to inspect uploaded PDF metadata: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Corrupted or unreadable PDF document.",
+        ) from exc
+
     return PdfInfoResponse(total_pages=total_pages, title=title)
 
 
@@ -1764,6 +1917,7 @@ async def explain_slide(
     ),
     prev_page_summary: Optional[str] = Form(
         default=None,
+        max_length=1200,
         description="Optional brief summary of page N-1 for seamless cross-page transitions",
     ),
     auth: AuthContext = Depends(resolve_auth_context),

@@ -421,6 +421,12 @@ class LecturePlan(BaseModel):
     )
 
 
+class FreeAskHistoryTurn(BaseModel):
+    """Validated prior conversation turn for standalone free-form tutor continuity."""
+    question: str = Field(default="", max_length=1200)
+    summary: str = Field(default="", max_length=800)
+
+
 class FreeAskRequest(BaseModel):
     """Request payload for standalone no-PDF free-form tutor & follow-up chat."""
     question: str = Field(
@@ -433,8 +439,9 @@ class FreeAskRequest(BaseModel):
         default=True,
         description="Whether to run Stage 1 Google Search grounding before generating the whiteboard plan.",
     )
-    history: Optional[List[dict[str, Any]]] = Field(
+    history: Optional[List[FreeAskHistoryTurn]] = Field(
         default=None,
+        max_length=12,
         description="Optional prior conversation turns [{question, summary}] for multi-turn continuity.",
     )
 

@@ -1,4 +1,4 @@
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 BoardMode = Literal["auto", "whiteboard", "pdf_overlay"]
 
@@ -307,7 +307,7 @@ FREE_TUTOR_SYSTEM_PROMPT = r"""You are an expert, versatile Saudi/Gulf master ed
 def build_free_tutor_system_prompt(
     grounded_facts: Optional[str] = None,
     sources: Optional[list[str]] = None,
-    history: Optional[list[dict]] = None,
+    history: Optional[list[Any]] = None,
 ) -> str:
     """Build the standalone no-PDF free-form tutor prompt with optional web grounding and multi-turn history."""
     prompt = FREE_TUTOR_SYSTEM_PROMPT
@@ -315,10 +315,16 @@ def build_free_tutor_system_prompt(
     cleaned_history: list[str] = []
     if isinstance(history, list):
         for idx, turn in enumerate(history[-6:], start=1):
-            if not isinstance(turn, dict):
+            if isinstance(turn, dict):
+                raw_q = turn.get("question")
+                raw_s = turn.get("summary")
+            elif hasattr(turn, "question") or hasattr(turn, "summary"):
+                raw_q = getattr(turn, "question", "")
+                raw_s = getattr(turn, "summary", "")
+            else:
                 continue
-            q = str(turn.get("question") or "").strip()
-            s = str(turn.get("summary") or "").strip()
+            q = str(raw_q or "").strip()
+            s = str(raw_s or "").strip()
             if q or s:
                 cleaned_history.append(f"Turn {idx} — Q: {q[:240]} | Taught: {s[:360]}")
 
