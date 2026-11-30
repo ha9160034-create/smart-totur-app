@@ -12,6 +12,17 @@ DEFAULT_DAILY_CREDITS = 15
 DEFAULT_GUEST_CREDITS = 3
 CREDITS_RESET_WINDOW = timedelta(hours=24)
 
+USER_PDFS_BUCKET = "user-pdfs"
+MAX_USER_LECTURES = 50
+MAX_USER_SESSIONS = 100
+
+_LECTURE_SELECT_V2 = (
+    "id, user_id, file_hash, title, total_pages, storage_path, file_size_bytes, created_at"
+)
+_LECTURE_SELECT_V1 = (
+    "id, user_id, file_hash, title, total_pages, created_at"
+)
+
 
 class _BoundedTTLCache:
     """Bounded LRU+TTL cache to prevent unbounded memory growth in fallback paths."""
@@ -720,8 +731,150 @@ async def set_guest_trial_used(
 
 
 # ---------------------------------------------------------------------------
+# Stage 20: Private Cloud PDF Storage Helpers (Bucket: user-pdfs)
+# ---------------------------------------------------------------------------
+def _is_valid_user_storage_path(storage_path: str, user_id: str) -> bool:
+    """Validate storage_path is non-empty, free of traversal, and strictly under `<user_id>/`."""
+    if not isinstance(storage_path, str) or not isinstance(user_id, str):
+        return False
+    uid = user_id.strip()
+    if not uid or not storage_path or storage_path != storage_path.strip():
+        return False
+    if "/" in uid or "\\" in uid or ".." in uid or "\x00" in uid:
+        return False
+    if (
+        storage_path.startswith("/")
+        or ".." in storage_path
+        or "\\" in storage_path
+        or "\x00" in storage_path
+    ):
+        return False
+    prefix = f"{uid}/"
+    if not storage_path.startswith(prefix):
+        return False
+    remainder = storage_path[len(prefix) :]
+    if not remainder or remainder.startswith("/") or "//" in remainder:
+        return False
+    return True
+
+
+async def upload_user_pdf(
+    user_id: str,
+    file_hash: str,
+    pdf_bytes: bytes,
+) -> Optional[str]:
+    """Upload a validated user PDF into private bucket `user-pdfs` under `<user_id>/<file_hash>.pdf`."""
+    if _supabase_client is None or not user_id or not file_hash or not pdf_bytes:
+        return None
+    clean_uid = str(user_id).strip()
+    clean_hash = str(file_hash).strip()
+    if not clean_uid or not clean_hash or "/" in clean_hash or "\\" in clean_hash or ".." in clean_hash:
+        return None
+    storage_path = f"{clean_uid}/{clean_hash}.pdf"
+    if not _is_valid_user_storage_path(storage_path, clean_uid):
+        return None
+
+    def _upload() -> str:
+        bucket = _supabase_client.storage.from_(USER_PDFS_BUCKET)
+        file_options = {"content-type": "application/pdf", "upsert": "true"}
+        try:
+            bucket.upload(
+                path=storage_path,
+                file=pdf_bytes,
+                file_options=file_options,
+            )
+        except Exception as upload_exc:
+            err_msg = str(upload_exc).lower()
+            if "already exists" in err_msg or "duplicate" in err_msg or "409" in err_msg:
+                bucket.update(
+                    path=storage_path,
+                    file=pdf_bytes,
+                    file_options=file_options,
+                )
+            else:
+                raise
+        return storage_path
+
+    try:
+        return await asyncio.to_thread(_upload)
+    except Exception as exc:
+        logger.warning("Supabase upload_user_pdf failed: %s", exc)
+        return None
+
+
+async def download_user_pdf(
+    storage_path: str,
+    expected_user_id: str,
+) -> Optional[bytes]:
+    """Download a private PDF from `user-pdfs` after verifying strict `<expected_user_id>/` ownership."""
+    if _supabase_client is None:
+        return None
+    if not _is_valid_user_storage_path(storage_path, expected_user_id):
+        logger.warning(
+            "Rejected download_user_pdf for invalid/unowned storage_path=%r user_id=%r",
+            storage_path,
+            expected_user_id,
+        )
+        return None
+
+    def _download() -> Optional[bytes]:
+        data = _supabase_client.storage.from_(USER_PDFS_BUCKET).download(storage_path)
+        if isinstance(data, (bytes, bytearray)):
+            return bytes(data)
+        return None
+
+    try:
+        return await asyncio.to_thread(_download)
+    except Exception as exc:
+        logger.warning("Supabase download_user_pdf failed: %s", exc)
+        return None
+
+
+async def delete_user_pdf(
+    storage_path: str,
+    expected_user_id: str,
+) -> bool:
+    """Remove a private PDF from `user-pdfs` after verifying strict `<expected_user_id>/` ownership."""
+    if _supabase_client is None:
+        return False
+    if not _is_valid_user_storage_path(storage_path, expected_user_id):
+        logger.warning(
+            "Rejected delete_user_pdf for invalid/unowned storage_path=%r user_id=%r",
+            storage_path,
+            expected_user_id,
+        )
+        return False
+
+    def _remove() -> bool:
+        _supabase_client.storage.from_(USER_PDFS_BUCKET).remove([storage_path])
+        return True
+
+    try:
+        return await asyncio.to_thread(_remove)
+    except Exception as exc:
+        logger.warning("Supabase delete_user_pdf failed: %s", exc)
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Lectures CRUD (Strictly Isolated per user_id)
 # ---------------------------------------------------------------------------
+def _select_lecture_row_sync(filters: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Select a single lecture row trying Stage 20 columns first, with Stage 18 fallback."""
+    for cols in (_LECTURE_SELECT_V2, _LECTURE_SELECT_V1):
+        try:
+            query = _supabase_client.table("lectures").select(cols)
+            for col, val in filters.items():
+                query = query.eq(col, val)
+            resp = query.limit(1).execute()
+            rows = resp.data or []
+            return rows[0] if rows else None
+        except Exception:
+            if cols == _LECTURE_SELECT_V1:
+                raise
+    return None
+
+
 async def get_lecture_by_hash(
     file_hash: str,
     user_id: Optional[str] = None,
@@ -730,16 +883,7 @@ async def get_lecture_by_hash(
         return None
 
     def _query() -> Optional[dict[str, Any]]:
-        resp = (
-            _supabase_client.table("lectures")
-            .select("id, user_id, file_hash, title, total_pages, created_at")
-            .eq("file_hash", file_hash)
-            .eq("user_id", user_id)
-            .limit(1)
-            .execute()
-        )
-        rows = resp.data or []
-        return rows[0] if rows else None
+        return _select_lecture_row_sync({"file_hash": file_hash, "user_id": user_id})
 
     try:
         return await asyncio.to_thread(_query)
@@ -753,44 +897,158 @@ async def create_or_get_lecture(
     title: str,
     total_pages: int,
     user_id: Optional[str] = None,
+    storage_path: Optional[str] = None,
+    file_size_bytes: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     """Insert a user-isolated lecture record or fetch the existing one for (user_id, file_hash)."""
     if _supabase_client is None or not user_id:
         return None
 
+    base_payload: dict[str, Any] = {
+        "user_id": user_id,
+        "file_hash": file_hash,
+        "title": title,
+        "total_pages": total_pages,
+    }
+    full_payload = dict(base_payload)
+    if storage_path is not None and _is_valid_user_storage_path(storage_path, user_id):
+        full_payload["storage_path"] = storage_path
+    if file_size_bytes is not None:
+        full_payload["file_size_bytes"] = max(0, int(file_size_bytes))
+
     def _upsert() -> Optional[dict[str, Any]]:
-        resp = (
-            _supabase_client.table("lectures")
-            .upsert(
-                {
-                    "user_id": user_id,
-                    "file_hash": file_hash,
-                    "title": title,
-                    "total_pages": total_pages,
-                },
-                on_conflict="user_id,file_hash",
+        try:
+            resp = (
+                _supabase_client.table("lectures")
+                .upsert(full_payload, on_conflict="user_id,file_hash")
+                .execute()
             )
-            .execute()
-        )
+        except Exception:
+            if full_payload == base_payload:
+                raise
+            # Graceful fallback if Stage 20 migration columns haven't been applied yet
+            resp = (
+                _supabase_client.table("lectures")
+                .upsert(base_payload, on_conflict="user_id,file_hash")
+                .execute()
+            )
         rows = resp.data or []
         if rows:
             return rows[0]
-        lookup = (
-            _supabase_client.table("lectures")
-            .select("id, user_id, file_hash, title, total_pages, created_at")
-            .eq("file_hash", file_hash)
-            .eq("user_id", user_id)
-            .limit(1)
-            .execute()
-        )
-        lookup_rows = lookup.data or []
-        return lookup_rows[0] if lookup_rows else None
+        return _select_lecture_row_sync({"file_hash": file_hash, "user_id": user_id})
 
     try:
         return await asyncio.to_thread(_upsert)
     except Exception as exc:
         logger.warning("Supabase create_or_get_lecture failed: %s", exc)
         return None
+
+
+async def update_lecture_storage_path(
+    lecture_id: str,
+    user_id: str,
+    storage_path: str,
+    file_size_bytes: Optional[int] = None,
+) -> bool:
+    """Attach a validated private storage_path (and optional size) to an owned lecture row."""
+    if (
+        _supabase_client is None
+        or not lecture_id
+        or not user_id
+        or not _is_valid_user_storage_path(storage_path, user_id)
+    ):
+        return False
+
+    update_payload: dict[str, Any] = {"storage_path": storage_path}
+    if file_size_bytes is not None:
+        update_payload["file_size_bytes"] = max(0, int(file_size_bytes))
+
+    def _update() -> bool:
+        resp = (
+            _supabase_client.table("lectures")
+            .update(update_payload)
+            .eq("id", lecture_id)
+            .eq("user_id", user_id)
+            .execute()
+        )
+        return bool(resp.data)
+
+    try:
+        return await asyncio.to_thread(_update)
+    except Exception as exc:
+        logger.warning("Supabase update_lecture_storage_path failed: %s", exc)
+        return False
+
+
+async def get_lecture_by_id(
+    lecture_id: str,
+    user_id: str,
+) -> Optional[dict[str, Any]]:
+    """Fetch a single lecture strictly owned by user_id."""
+    if _supabase_client is None or not lecture_id or not user_id:
+        return None
+
+    def _query() -> Optional[dict[str, Any]]:
+        return _select_lecture_row_sync({"id": lecture_id, "user_id": user_id})
+
+    try:
+        return await asyncio.to_thread(_query)
+    except Exception as exc:
+        logger.warning("Supabase get_lecture_by_id failed: %s", exc)
+        return None
+
+
+async def count_user_lectures(user_id: str) -> int:
+    """Return total count of lectures owned by user_id."""
+    if _supabase_client is None or not user_id:
+        return 0
+
+    def _count() -> int:
+        resp = (
+            _supabase_client.table("lectures")
+            .select("id", count="exact")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        if getattr(resp, "count", None) is not None:
+            return max(0, int(resp.count))
+        return len(resp.data or [])
+
+    try:
+        return await asyncio.to_thread(_count)
+    except Exception as exc:
+        logger.warning("Supabase count_user_lectures failed: %s", exc)
+        return 0
+
+
+async def delete_lecture(lecture_id: str, user_id: str) -> bool:
+    """Delete an owned lecture (and its private cloud PDF if present). Returns True if deleted."""
+    if _supabase_client is None or not lecture_id or not user_id:
+        return False
+
+    lecture = await get_lecture_by_id(lecture_id, user_id)
+    if lecture is None:
+        return False
+
+    storage_path = lecture.get("storage_path")
+    if isinstance(storage_path, str) and storage_path.strip():
+        await delete_user_pdf(storage_path.strip(), user_id)
+
+    def _delete() -> bool:
+        resp = (
+            _supabase_client.table("lectures")
+            .delete()
+            .eq("id", lecture_id)
+            .eq("user_id", user_id)
+            .execute()
+        )
+        return bool(resp.data)
+
+    try:
+        return await asyncio.to_thread(_delete)
+    except Exception as exc:
+        logger.warning("Supabase delete_lecture failed: %s", exc)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -969,14 +1227,25 @@ async def list_lectures_with_cached_pages(
         return []
 
     def _query() -> list[dict[str, Any]]:
-        lectures_resp = (
-            _supabase_client.table("lectures")
-            .select("id, user_id, file_hash, title, total_pages, created_at")
-            .eq("user_id", user_id)
-            .order("created_at", desc=True)
-            .limit(limit)
-            .execute()
-        )
+        try:
+            lectures_resp = (
+                _supabase_client.table("lectures")
+                .select(_LECTURE_SELECT_V2)
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+                .limit(limit)
+                .execute()
+            )
+        except Exception:
+            # Graceful fallback if Stage 20 migration columns haven't been applied yet
+            lectures_resp = (
+                _supabase_client.table("lectures")
+                .select(_LECTURE_SELECT_V1)
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+                .limit(limit)
+                .execute()
+            )
         lectures = list(lectures_resp.data or [])
         if not lectures:
             return []
@@ -1024,12 +1293,18 @@ async def list_lectures_with_cached_pages(
         for lec in lectures:
             cached_entries = by_lecture.get(lec["id"], [])
             unique_pages = sorted({entry["page_number"] for entry in cached_entries})
+            storage_path = lec.get("storage_path") or None
+            raw_size = lec.get("file_size_bytes")
+            file_size_bytes = int(raw_size) if raw_size is not None else None
             enriched.append(
                 {
                     "id": lec["id"],
                     "title": lec["title"],
                     "total_pages": int(lec["total_pages"]),
                     "created_at": lec.get("created_at"),
+                    "storage_path": storage_path,
+                    "has_cloud_pdf": bool(storage_path),
+                    "file_size_bytes": file_size_bytes,
                     "cached_page_numbers": unique_pages,
                     "cached_pages": cached_entries,
                 }
@@ -1055,18 +1330,9 @@ async def get_cached_page_by_lecture_id(
         return None
 
     def _query() -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
-        lec_resp = (
-            _supabase_client.table("lectures")
-            .select("id, user_id, file_hash, title, total_pages, created_at")
-            .eq("id", lecture_id)
-            .eq("user_id", user_id)
-            .limit(1)
-            .execute()
-        )
-        lec_rows = lec_resp.data or []
-        if not lec_rows:
+        lecture = _select_lecture_row_sync({"id": lecture_id, "user_id": user_id})
+        if lecture is None:
             return None
-        lecture = lec_rows[0]
 
         query = (
             _supabase_client.table("explained_pages")
@@ -1094,3 +1360,246 @@ async def get_cached_page_by_lecture_id(
     except Exception as exc:
         logger.warning("Supabase get_cached_page_by_lecture_id failed: %s", exc)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Stage 20: Saved Whiteboard Sessions CRUD (Strictly Isolated per user_id)
+# ---------------------------------------------------------------------------
+_BOARD_SESSION_SELECT_FULL = (
+    "id, user_id, title, messages, board_snapshot, active_lecture_id, created_at, updated_at"
+)
+
+
+def _normalize_board_session_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "user_id": row["user_id"],
+        "title": row["title"],
+        "messages": row.get("messages") if isinstance(row.get("messages"), list) else [],
+        "board_snapshot": (
+            row.get("board_snapshot") if isinstance(row.get("board_snapshot"), dict) else {}
+        ),
+        "active_lecture_id": row.get("active_lecture_id"),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+    }
+
+
+async def list_board_sessions(
+    user_id: str,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Return lightweight whiteboard session summaries strictly isolated to user_id."""
+    if _supabase_client is None or not user_id:
+        return []
+
+    safe_limit = max(1, min(int(limit), MAX_USER_SESSIONS))
+
+    def _query() -> list[dict[str, Any]]:
+        # Prefer JSON arrow projection to avoid transferring heavy slide_image_data_uri blobs
+        try:
+            resp = (
+                _supabase_client.table("board_sessions")
+                .select(
+                    "id, title, active_lecture_id, created_at, updated_at, "
+                    "messages, plan_steps:board_snapshot->plan->steps"
+                )
+                .eq("user_id", user_id)
+                .order("updated_at", desc=True)
+                .limit(safe_limit)
+                .execute()
+            )
+            rows = list(resp.data or [])
+        except Exception:
+            resp = (
+                _supabase_client.table("board_sessions")
+                .select(
+                    "id, title, active_lecture_id, created_at, updated_at, "
+                    "messages, board_snapshot"
+                )
+                .eq("user_id", user_id)
+                .order("updated_at", desc=True)
+                .limit(safe_limit)
+                .execute()
+            )
+            rows = list(resp.data or [])
+
+        summaries: list[dict[str, Any]] = []
+        for row in rows:
+            raw_messages = row.get("messages")
+            message_count = len(raw_messages) if isinstance(raw_messages, list) else 0
+
+            if "plan_steps" in row:
+                steps_val = row.get("plan_steps")
+                step_count = len(steps_val) if isinstance(steps_val, list) else 0
+            else:
+                snap = row.get("board_snapshot")
+                plan = snap.get("plan") if isinstance(snap, dict) else None
+                steps_val = plan.get("steps") if isinstance(plan, dict) else None
+                step_count = len(steps_val) if isinstance(steps_val, list) else 0
+
+            summaries.append(
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "active_lecture_id": row.get("active_lecture_id"),
+                    "message_count": message_count,
+                    "step_count": step_count,
+                    "created_at": row.get("created_at"),
+                    "updated_at": row.get("updated_at"),
+                }
+            )
+        return summaries
+
+    try:
+        return await asyncio.to_thread(_query)
+    except Exception as exc:
+        logger.warning("Supabase list_board_sessions failed: %s", exc)
+        return []
+
+
+async def upsert_board_session(
+    user_id: str,
+    title: str,
+    messages: list[dict[str, Any]],
+    board_snapshot: dict[str, Any],
+    active_lecture_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Create or update a user-isolated saved whiteboard session.
+    - Verifies `active_lecture_id` ownership (clears to None if unowned).
+    - When `session_id` is provided, updates strictly `(id, user_id)` and returns None if unowned/missing.
+    - When creating a new session, prunes oldest sessions for `user_id` if at/above `MAX_USER_SESSIONS`.
+    """
+    if _supabase_client is None or not user_id:
+        return None
+
+    clean_title = (title or "").strip()[:200] or "جلسة لَوح"
+    clean_messages = messages if isinstance(messages, list) else []
+    clean_snapshot = board_snapshot if isinstance(board_snapshot, dict) else {}
+
+    verified_lecture_id: Optional[str] = None
+    if active_lecture_id:
+        owned_lecture = await get_lecture_by_id(active_lecture_id, user_id)
+        if owned_lecture is not None:
+            verified_lecture_id = str(owned_lecture["id"])
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    def _write() -> Optional[dict[str, Any]]:
+        if session_id:
+            resp = (
+                _supabase_client.table("board_sessions")
+                .update(
+                    {
+                        "title": clean_title,
+                        "messages": clean_messages,
+                        "board_snapshot": clean_snapshot,
+                        "active_lecture_id": verified_lecture_id,
+                        "updated_at": now_iso,
+                    }
+                )
+                .eq("id", session_id)
+                .eq("user_id", user_id)
+                .execute()
+            )
+            rows = resp.data or []
+            return _normalize_board_session_row(rows[0]) if rows else None
+
+        # Enforce per-user cap by pruning oldest excess sessions before inserting
+        existing_resp = (
+            _supabase_client.table("board_sessions")
+            .select("id")
+            .eq("user_id", user_id)
+            .order("updated_at", desc=True)
+            .execute()
+        )
+        existing_rows = list(existing_resp.data or [])
+        if len(existing_rows) >= MAX_USER_SESSIONS:
+            keep_count = max(0, MAX_USER_SESSIONS - 1)
+            stale_ids = [
+                row["id"]
+                for row in existing_rows[keep_count:]
+                if row.get("id")
+            ]
+            if stale_ids:
+                _supabase_client.table("board_sessions").delete().eq(
+                    "user_id", user_id
+                ).in_("id", stale_ids).execute()
+
+        insert_resp = (
+            _supabase_client.table("board_sessions")
+            .insert(
+                {
+                    "user_id": user_id,
+                    "title": clean_title,
+                    "messages": clean_messages,
+                    "board_snapshot": clean_snapshot,
+                    "active_lecture_id": verified_lecture_id,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+            )
+            .execute()
+        )
+        rows = insert_resp.data or []
+        return _normalize_board_session_row(rows[0]) if rows else None
+
+    try:
+        return await asyncio.to_thread(_write)
+    except Exception as exc:
+        logger.warning("Supabase upsert_board_session failed: %s", exc)
+        return None
+
+
+async def get_board_session(
+    session_id: str,
+    user_id: str,
+) -> Optional[dict[str, Any]]:
+    """Fetch a full saved whiteboard session strictly owned by user_id."""
+    if _supabase_client is None or not session_id or not user_id:
+        return None
+
+    def _query() -> Optional[dict[str, Any]]:
+        resp = (
+            _supabase_client.table("board_sessions")
+            .select(_BOARD_SESSION_SELECT_FULL)
+            .eq("id", session_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        rows = resp.data or []
+        return _normalize_board_session_row(rows[0]) if rows else None
+
+    try:
+        return await asyncio.to_thread(_query)
+    except Exception as exc:
+        logger.warning("Supabase get_board_session failed: %s", exc)
+        return None
+
+
+async def delete_board_session(
+    session_id: str,
+    user_id: str,
+) -> bool:
+    """Delete a saved whiteboard session strictly owned by user_id. Returns True if deleted."""
+    if _supabase_client is None or not session_id or not user_id:
+        return False
+
+    def _delete() -> bool:
+        resp = (
+            _supabase_client.table("board_sessions")
+            .delete()
+            .eq("id", session_id)
+            .eq("user_id", user_id)
+            .execute()
+        )
+        return bool(resp.data)
+
+    try:
+        return await asyncio.to_thread(_delete)
+    except Exception as exc:
+        logger.warning("Supabase delete_board_session failed: %s", exc)
+        return False

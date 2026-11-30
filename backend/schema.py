@@ -1,3 +1,4 @@
+import json
 from typing import Any, List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
@@ -457,4 +458,89 @@ class ExplainSlideResponse(BaseModel):
     slide_height: int = Field(..., gt=0, description="Rendered slide height in pixels.")
     page_number: int = Field(..., ge=1)
     total_pages: int = Field(..., ge=1)
+
+
+# ---------------------------------------------------------------------------
+# Stage 20: Cloud PDF Library & Saved Whiteboard Sessions Schemas
+# ---------------------------------------------------------------------------
+MAX_BOARD_SESSION_PAYLOAD_BYTES = 1_500_000  # 1.5 MB UTF-8 serialized cap
+
+
+class ExplainCloudLectureRequest(BaseModel):
+    """Request payload for explaining a page directly from a cloud-stored lecture PDF."""
+    page_number: int = Field(..., ge=1, description="1-based page number to explain.")
+    board_mode: Literal["auto", "whiteboard", "pdf_overlay"] = "auto"
+    use_deep_model: bool = False
+    prev_page_summary: Optional[str] = Field(
+        default=None,
+        max_length=1200,
+        description="Optional brief summary of page N-1 for seamless cross-page transitions.",
+    )
+
+
+class SaveBoardSessionRequest(BaseModel):
+    """Request payload for creating or updating a saved whiteboard + chat session."""
+    session_id: Optional[str] = Field(default=None, max_length=64)
+    title: str = Field(..., min_length=1, max_length=200)
+    messages: List[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    board_snapshot: dict[str, Any] = Field(default_factory=dict)
+    active_lecture_id: Optional[str] = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_session_payload(self) -> "SaveBoardSessionRequest":
+        cleaned_title = self.title.strip()
+        if not cleaned_title:
+            raise ValueError("Session title cannot be blank.")
+        self.title = cleaned_title
+
+        if self.session_id is not None:
+            stripped_sid = self.session_id.strip()
+            self.session_id = stripped_sid or None
+
+        if self.active_lecture_id is not None:
+            stripped_lid = self.active_lecture_id.strip()
+            self.active_lecture_id = stripped_lid or None
+
+        messages_bytes = len(
+            json.dumps(self.messages, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        snapshot_bytes = len(
+            json.dumps(self.board_snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        total_bytes = messages_bytes + snapshot_bytes
+        if total_bytes > MAX_BOARD_SESSION_PAYLOAD_BYTES:
+            raise ValueError(
+                f"Session payload size ({total_bytes} bytes) exceeds maximum allowed limit "
+                f"of {MAX_BOARD_SESSION_PAYLOAD_BYTES} bytes (1.5 MB)."
+            )
+        return self
+
+
+class BoardSessionSummary(BaseModel):
+    """Lightweight summary entry for listing a user's saved whiteboard sessions."""
+    id: str
+    title: str
+    active_lecture_id: Optional[str] = None
+    message_count: int = 0
+    step_count: int = 0
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class BoardSessionDetail(BaseModel):
+    """Full saved whiteboard session including chat messages and board snapshot."""
+    id: str
+    title: str
+    messages: List[dict[str, Any]] = Field(default_factory=list)
+    board_snapshot: dict[str, Any] = Field(default_factory=dict)
+    active_lecture_id: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class BoardSessionListResponse(BaseModel):
+    """Envelope returned by GET /api/sessions."""
+    sessions: List[BoardSessionSummary] = Field(default_factory=list)
+    supabase_configured: bool = False
+
 

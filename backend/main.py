@@ -8,6 +8,7 @@ import math
 import os
 import re
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
@@ -23,15 +24,26 @@ from fastapi.responses import JSONResponse
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 import db
 from prompts import (
     build_free_tutor_system_prompt,
     build_qa_system_prompt,
     build_tutor_system_prompt,
+    build_vision_ocr_system_prompt,
 )
-from schema import ExplainSlideResponse, FreeAskRequest, LecturePlan, VisualAction
+from schema import (
+    BoardSessionDetail,
+    BoardSessionListResponse,
+    BoardSessionSummary,
+    ExplainCloudLectureRequest,
+    ExplainSlideResponse,
+    FreeAskRequest,
+    LecturePlan,
+    SaveBoardSessionRequest,
+    VisualAction,
+)
 
 load_dotenv()
 
@@ -58,6 +70,8 @@ EMBEDDING_DIM: int = 768
 PDF_RENDER_DPI: int = max(150, min(200, int(os.getenv("PDF_RENDER_DPI", "160"))))
 MAX_PDF_SIZE_MB: int = max(1, int(os.getenv("MAX_PDF_SIZE_MB", "25")))
 MAX_PDF_SIZE_BYTES: int = MAX_PDF_SIZE_MB * 1024 * 1024
+MAX_IMAGE_SIZE_MB: int = 8
+MAX_IMAGE_SIZE_BYTES: int = 8 * 1024 * 1024
 MAX_RENDER_DIM_PX: int = max(1024, int(os.getenv("MAX_RENDER_DIM_PX", "2048")))
 MAX_INDEXED_PAGES: int = max(1, int(os.getenv("MAX_INDEXED_PAGES", "200")))
 MAX_CHUNKS_PER_LECTURE: int = max(10, int(os.getenv("MAX_CHUNKS_PER_LECTURE", "600")))
@@ -83,6 +97,8 @@ GUEST_IP_MAX_CREDITS: int = max(
 )
 PDF_INFO_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("PDF_INFO_RATE_LIMIT_PER_MIN", "20")))
 GUEST_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("GUEST_RATE_LIMIT_PER_MIN", "15")))
+LECTURE_UPLOAD_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("LECTURE_UPLOAD_RATE_LIMIT_PER_MIN", "10")))
+SESSION_WRITE_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("SESSION_WRITE_RATE_LIMIT_PER_MIN", "30")))
 
 # Bilingual TTS Configuration:
 # Primary (optional): Google Cloud TTS Chirp 3 HD — disabled by default unless GOOGLE_TTS_API_KEY is explicitly set separately from GEMINI_API_KEY
@@ -222,6 +238,61 @@ async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
             detail="Invalid file payload: uploaded file does not have a valid PDF header.",
         )
     return data
+
+
+def _is_valid_uuid(val: Optional[str]) -> bool:
+    """Return True if val is a syntactically valid UUID string."""
+    if not val or not isinstance(val, str):
+        return False
+    try:
+        uuid.UUID(val.strip())
+        return True
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
+async def _read_image_upload_bounded(
+    file: UploadFile,
+    max_bytes: int,
+) -> tuple[bytes, str]:
+    """
+    Stream uploaded image in 512 KiB chunks, aborting immediately with 413 if > max_bytes,
+    and verify real image magic bytes (JPEG, PNG, WebP). Returns (data, verified_mime_type).
+    """
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 512 * 1024  # 512 KiB
+
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Image exceeds maximum allowed size of {MAX_IMAGE_SIZE_MB} MB.",
+            )
+        chunks.append(chunk)
+
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded image file is empty.",
+        )
+
+    if data.startswith(b"\xff\xd8\xff"):
+        return data, "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return data, "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return data, "image/webp"
+
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Unsupported or invalid image file. Allowed formats: JPEG, PNG, WebP.",
+    )
 
 
 class PdfPageRangeError(ValueError):
@@ -588,6 +659,7 @@ class MeResponse(BaseModel):
 # ---------------------------------------------------------------------------
 CREDIT_COST_TEXT = 1
 CREDIT_COST_PDF_EXPLAIN = 2
+CREDIT_COST_IMAGE_OCR = 2
 
 
 class _BoundedRateLimiter:
@@ -638,6 +710,16 @@ _guest_rate_limiter = _BoundedRateLimiter(
     window_sec=60.0,
     max_keys=4096,
 )
+_lecture_upload_rate_limiter = _BoundedRateLimiter(
+    max_requests=LECTURE_UPLOAD_RATE_LIMIT_PER_MIN,
+    window_sec=60.0,
+    max_keys=4096,
+)
+_session_write_rate_limiter = _BoundedRateLimiter(
+    max_requests=SESSION_WRITE_RATE_LIMIT_PER_MIN,
+    window_sec=60.0,
+    max_keys=4096,
+)
 
 
 def _enforce_rate_limit(limiter: _BoundedRateLimiter, key: str, detail: str) -> None:
@@ -662,6 +744,22 @@ class AuthContext:
     guest_ip_key: Optional[str] = None
     guest_dev_key: Optional[str] = None
     client_ip: str = "unknown"
+
+
+def _require_authenticated(
+    auth: AuthContext,
+    message: str = "يرجى تسجيل الدخول لاستخدام هذه الميزة.",
+) -> str:
+    """Require a verified authenticated Supabase user; reject guests with structured 401 AUTH_REQUIRED."""
+    if not auth.is_authenticated or not auth.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "AUTH_REQUIRED",
+                "detail": message,
+            },
+        )
+    return auth.user_id
 
 
 async def _verify_supabase_jwt(token: str) -> Optional[dict[str, Any]]:
@@ -901,6 +999,15 @@ class LectureSummary(BaseModel):
     created_at: Optional[str] = None
     cached_page_numbers: list[int] = Field(default_factory=list)
     cached_pages: list[CachedPageSummary] = Field(default_factory=list)
+    has_cloud_pdf: bool = False
+    storage_path: Optional[str] = None
+    file_size_bytes: Optional[int] = None
+
+    @model_validator(mode="after")
+    def _sync_has_cloud_pdf(self) -> "LectureSummary":
+        if self.storage_path and not self.has_cloud_pdf:
+            self.has_cloud_pdf = True
+        return self
 
 
 class RecentLecturesResponse(BaseModel):
@@ -964,6 +1071,8 @@ async def _ensure_lecture_indexed(
     filename: str,
     user_id: Optional[str] = None,
     existing_lecture: Optional[dict[str, Any]] = None,
+    storage_path: Optional[str] = None,
+    file_size_bytes: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     """
     Ensure the PDF exists in `lectures` (isolated to user_id) and has its full-document
@@ -974,6 +1083,17 @@ async def _ensure_lecture_indexed(
 
     lecture = existing_lecture or await db.get_lecture_by_hash(file_hash, user_id=user_id)
     if lecture is not None:
+        if storage_path and not lecture.get("storage_path"):
+            updated = await db.update_lecture_storage_path(
+                str(lecture["id"]),
+                user_id,
+                storage_path,
+                file_size_bytes=file_size_bytes,
+            )
+            if updated:
+                lecture["storage_path"] = storage_path
+                if file_size_bytes is not None:
+                    lecture["file_size_bytes"] = file_size_bytes
         if await db.has_lecture_chunks(lecture["id"]):
             return lecture
 
@@ -993,6 +1113,8 @@ async def _ensure_lecture_indexed(
             title=title,
             total_pages=total_pages,
             user_id=user_id,
+            storage_path=storage_path,
+            file_size_bytes=file_size_bytes,
         )
     if lecture is None:
         return None
@@ -1535,6 +1657,159 @@ async def list_lectures(
     )
 
 
+@app.post(
+    "/api/lectures/upload",
+    response_model=LectureSummary,
+    summary="Upload and index a PDF (<= 25 MB) into the authenticated user's Cloud PDF Library",
+)
+async def upload_cloud_lecture(
+    file: UploadFile = File(..., description="Lecture PDF file (max 25 MB)"),
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> LectureSummary:
+    user_id = _require_authenticated(
+        auth,
+        "يرجى تسجيل الدخول لرفع ملفات PDF إلى مكتبتك السحابية.",
+    )
+    if not db.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase cloud library is not configured on the server.",
+        )
+
+    _enforce_rate_limit(
+        _lecture_upload_rate_limiter,
+        f"user:{user_id}",
+        "Too many lecture uploads. Please wait a minute and try again.",
+    )
+
+    if file.content_type and file.content_type not in (
+        "application/pdf",
+        "application/octet-stream",
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported content type '{file.content_type}'. Please upload a PDF file.",
+        )
+
+    pdf_bytes = await _read_upload_bounded(file, MAX_PDF_SIZE_BYTES)
+    file_size_bytes = len(pdf_bytes)
+
+    def _validate_pdf(raw: bytes) -> int:
+        with fitz.open(stream=raw, filetype="pdf") as doc:
+            if doc.needs_pass:
+                raise PdfEncryptedError("PDF is password-protected and cannot be read.")
+            if doc.page_count == 0:
+                raise PdfPageRangeError("PDF contains zero pages.")
+            return int(doc.page_count)
+
+    try:
+        validated_pages = await asyncio.to_thread(_validate_pdf, pdf_bytes)
+    except PdfEncryptedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except PdfPageRangeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.warning("Failed to validate uploaded cloud PDF: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Corrupted or unreadable PDF document.",
+        ) from exc
+
+    file_hash = hashlib.sha256(pdf_bytes).hexdigest()
+    existing_lecture = await db.get_lecture_by_hash(file_hash, user_id=user_id)
+    if existing_lecture is None:
+        current_count = await db.count_user_lectures(user_id)
+        if current_count >= db.MAX_USER_LECTURES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Cloud PDF library limit reached (maximum {db.MAX_USER_LECTURES} lectures). "
+                    "Please delete an older lecture before uploading a new one."
+                ),
+            )
+
+    storage_path = await db.upload_user_pdf(user_id, file_hash, pdf_bytes)
+    if not storage_path:
+        if existing_lecture and existing_lecture.get("storage_path"):
+            storage_path = str(existing_lecture["storage_path"])
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to store PDF in cloud storage. Please try again later.",
+            )
+
+    lecture_row = await _ensure_lecture_indexed(
+        file_hash=file_hash,
+        pdf_bytes=pdf_bytes,
+        filename=file.filename or "lecture.pdf",
+        user_id=user_id,
+        existing_lecture=existing_lecture,
+        storage_path=storage_path,
+        file_size_bytes=file_size_bytes,
+    )
+    if lecture_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to create lecture record in database.",
+        )
+
+    lecture_id = str(lecture_row["id"])
+    if (
+        lecture_row.get("storage_path") != storage_path
+        or lecture_row.get("file_size_bytes") != file_size_bytes
+    ):
+        await db.update_lecture_storage_path(
+            lecture_id,
+            user_id,
+            storage_path,
+            file_size_bytes=file_size_bytes,
+        )
+        lecture_row["storage_path"] = storage_path
+        lecture_row["file_size_bytes"] = file_size_bytes
+
+    cached_page_numbers: list[int] = []
+    cached_pages: list[CachedPageSummary] = []
+    if existing_lecture is not None:
+        all_rows = await db.list_lectures_with_cached_pages(
+            user_id=user_id,
+            limit=db.MAX_USER_LECTURES,
+        )
+        for item in all_rows:
+            if str(item.get("id")) == lecture_id:
+                cached_page_numbers = list(item.get("cached_page_numbers") or [])
+                cached_pages = [
+                    CachedPageSummary.model_validate(cp)
+                    for cp in (item.get("cached_pages") or [])
+                ]
+                break
+
+    logger.info(
+        "Uploaded cloud PDF | user=%s | lecture=%s | pages=%d | size_kb=%.1f",
+        user_id,
+        lecture_id,
+        int(lecture_row.get("total_pages") or validated_pages),
+        file_size_bytes / 1024.0,
+    )
+
+    return LectureSummary(
+        id=lecture_id,
+        title=str(lecture_row.get("title") or file.filename or "Untitled Lecture"),
+        total_pages=int(lecture_row.get("total_pages") or validated_pages),
+        created_at=lecture_row.get("created_at"),
+        cached_page_numbers=cached_page_numbers,
+        cached_pages=cached_pages,
+        has_cloud_pdf=bool(storage_path),
+        storage_path=storage_path,
+        file_size_bytes=file_size_bytes,
+    )
+
+
 @app.get(
     "/api/lectures/{lecture_id}/pages/{page_number}",
     response_model=ExplainSlideWithAudioResponse,
@@ -1587,6 +1862,281 @@ async def get_cached_lecture_page(
         ) from exc
 
 
+@app.post(
+    "/api/lectures/{lecture_id}/explain",
+    response_model=ExplainSlideWithAudioResponse,
+    summary="Explain any page of a cloud-stored lecture PDF directly without re-uploading from mobile",
+)
+async def explain_cloud_lecture_page(
+    lecture_id: str,
+    payload: ExplainCloudLectureRequest,
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> ExplainSlideWithAudioResponse:
+    user_id = _require_authenticated(
+        auth,
+        "يرجى تسجيل الدخول لشرح المحاضرات من مكتبتك السحابية.",
+    )
+    if not _is_valid_uuid(lecture_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid lecture_id format.",
+        )
+    if not db.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase cloud library is not configured on the server.",
+        )
+    if _genai_client is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server misconfiguration: GEMINI_API_KEY is missing.",
+        )
+
+    req_started = time.perf_counter()
+    lecture = await db.get_lecture_by_id(lecture_id, user_id)
+    if lecture is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Lecture '{lecture_id}' not found.",
+        )
+
+    stored_total_pages = int(lecture.get("total_pages") or 0)
+    if stored_total_pages > 0 and payload.page_number > stored_total_pages:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"page_number={payload.page_number} is out of range (valid pages: 1..{stored_total_pages}).",
+        )
+
+    # 1. Fast cache hit path (0 credits!)
+    cached_row = await db.get_cached_explained_page(
+        lecture_id=lecture_id,
+        page_number=payload.page_number,
+        board_mode=payload.board_mode,
+        use_deep_model=payload.use_deep_model,
+    )
+    if cached_row is not None:
+        try:
+            cached_response = _build_response_from_cache(lecture, cached_row)
+            cached_response.remaining_credits = auth.remaining_credits
+            elapsed_ms = (time.perf_counter() - req_started) * 1000.0
+            logger.info(
+                "CLOUD CACHE HIT | user=%s | lecture=%s | page=%d/%d | mode=%s | deep=%s | %.1fms",
+                user_id,
+                lecture_id,
+                payload.page_number,
+                int(lecture.get("total_pages") or payload.page_number),
+                payload.board_mode,
+                payload.use_deep_model,
+                elapsed_ms,
+            )
+            return cached_response
+        except (ValidationError, KeyError, ValueError) as exc:
+            logger.warning(
+                "Cached cloud page invalid; regenerating lecture=%s page=%d: %s",
+                lecture_id,
+                payload.page_number,
+                exc,
+            )
+
+    # 2. Cache miss: verify cloud storage_path & download original PDF bytes
+    storage_path = str(lecture.get("storage_path") or "").strip()
+    if not storage_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No cloud PDF is stored for this lecture. Please re-upload the PDF.",
+        )
+
+    pdf_bytes = await db.download_user_pdf(storage_path, user_id)
+    if not pdf_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Stored cloud PDF file could not be downloaded or is no longer available.",
+        )
+
+    # 3. Consume 2 credits atomically with automatic refund on upstream error
+    remaining_credits, deducted = await _consume_credits_or_raise(
+        auth, cost=CREDIT_COST_PDF_EXPLAIN
+    )
+
+    try:
+        try:
+            image_bytes, total_pages, slide_width, slide_height, current_page_text = (
+                await asyncio.to_thread(
+                    _render_pdf_page_in_memory,
+                    pdf_bytes,
+                    payload.page_number,
+                    PDF_RENDER_DPI,
+                    MAX_RENDER_DIM_PX,
+                )
+            )
+        except PdfEncryptedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        except PdfPageRangeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        except (fitz.FileDataError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Corrupted or unreadable PDF document.",
+            ) from exc
+
+        rag_context = await _retrieve_rag_context(
+            lecture_id=lecture_id,
+            exclude_page_number=payload.page_number,
+            query_source_text=current_page_text,
+            match_count=3,
+        )
+
+        effective_prev_summary: Optional[str] = (payload.prev_page_summary or "").strip() or None
+        if payload.page_number > 1 and not effective_prev_summary:
+            try:
+                prev_cached = await db.get_cached_page_by_lecture_id(
+                    lecture_id=lecture_id,
+                    page_number=payload.page_number - 1,
+                    user_id=user_id,
+                )
+                if prev_cached is not None:
+                    _, prev_row = prev_cached
+                    effective_prev_summary = _summarize_cached_plan(prev_row.get("plan_json"))
+            except Exception as exc:
+                logger.warning(
+                    "Cross-page summary lookup for cloud lecture=%s page=%d failed safely: %s",
+                    lecture_id,
+                    payload.page_number - 1,
+                    exc,
+                )
+                effective_prev_summary = None
+
+        model_chain = _build_model_fallback_chain(payload.use_deep_model)
+        system_prompt = build_tutor_system_prompt(
+            payload.board_mode,
+            rag_context=rag_context,
+            page_number=payload.page_number,
+            prev_page_summary=effective_prev_summary,
+        )
+        continuity_hint = (
+            "You may open Step 1 with a brief 1-clause welcome since this is Page 1."
+            if payload.page_number == 1
+            else (
+                f"This is Page {payload.page_number} (mid-lecture): DO NOT greet or re-introduce the lecture—open Step 1 "
+                "with a natural 1-sentence transition continuing directly from the previous slide."
+            )
+        )
+        user_instruction = (
+            f"Explain slide page {payload.page_number} of {total_pages} from this lecture PDF deeply and thoroughly. "
+            f"Do NOT summarize briefly: unpack every concept, diagram component, equation, or code line into "
+            f"6 to 8 detailed steps, including concrete mental analogies, worked examples, and an exam takeaway wb_note. "
+            f"Keep each step's speech_ar strictly 22 to 42 words in warm, clear White Saudi Educational Arabic "
+            f"(عربية سعودية بيضاء تعليمية قريبة من الفصحى المبسطة) WITHOUT Arabic harakat or raw code symbols "
+            f"(#, {{}}, [], ;) inside speech_ar, placing a natural Arabic classifier noun right before every English "
+            f"technical term. {continuity_hint} For EVERY wb_code action, you MUST populate the `code` field with "
+            f"3 to 8 lines of real runnable code separated by real newlines (never empty). "
+            f"Follow board_mode='{payload.board_mode}' strictly and return a valid LecturePlan JSON."
+        )
+
+        logger.info(
+            "Cloud explaining page %d/%d | user=%s | lecture=%s | mode=%s | chain=%s | img_kb=%.1f | rem_credits=%d",
+            payload.page_number,
+            total_pages,
+            user_id,
+            lecture_id,
+            payload.board_mode,
+            " -> ".join(model_chain),
+            len(image_bytes) / 1024.0,
+            remaining_credits,
+        )
+
+        plan, used_model = await _generate_plan_with_fallback(
+            image_bytes=image_bytes,
+            system_prompt=system_prompt,
+            user_instruction=user_instruction,
+            model_chain=model_chain,
+        )
+    except Exception:
+        await _refund_credits_safe(auth, deducted)
+        raise
+
+    sanitized_plan = _sanitize_plan(plan, payload.board_mode)
+    encoded_b64 = base64.b64encode(image_bytes).decode("ascii")
+    step_audio = await _synthesize_plan_audio(sanitized_plan)
+
+    await db.save_explained_page(
+        lecture_id=lecture_id,
+        page_number=payload.page_number,
+        board_mode=payload.board_mode,
+        use_deep_model=payload.use_deep_model,
+        plan_json=sanitized_plan.model_dump(mode="json"),
+        page_image_base64=encoded_b64,
+        slide_width=slide_width,
+        slide_height=slide_height,
+        step_audios_json=[item.model_dump(mode="json") for item in step_audio],
+    )
+
+    logger.info(
+        "Completed cloud page %d/%d | lecture=%s | used_model=%s | steps=%d | audio_ready=%d/%d | rag=%s | rem_credits=%d",
+        payload.page_number,
+        total_pages,
+        lecture_id,
+        used_model,
+        len(sanitized_plan.steps),
+        sum(1 for a in step_audio if a.audio_base64),
+        len(step_audio),
+        bool(rag_context),
+        remaining_credits,
+    )
+
+    return ExplainSlideWithAudioResponse(
+        plan=sanitized_plan,
+        slide_image_data_uri=f"data:image/jpeg;base64,{encoded_b64}",
+        slide_width=slide_width,
+        slide_height=slide_height,
+        page_number=payload.page_number,
+        total_pages=total_pages,
+        step_audio=step_audio,
+        cached=False,
+        lecture_id=lecture_id,
+        remaining_credits=remaining_credits,
+    )
+
+
+@app.delete(
+    "/api/lectures/{lecture_id}",
+    summary="Delete an owned lecture, its cached pages/chunks, and its cloud PDF file",
+)
+async def delete_cloud_lecture(
+    lecture_id: str,
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> dict[str, Any]:
+    user_id = _require_authenticated(
+        auth,
+        "يرجى تسجيل الدخول لإدارة مكتبتك السحابية.",
+    )
+    if not _is_valid_uuid(lecture_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid lecture_id format.",
+        )
+    if not db.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase cloud library is not configured on the server.",
+        )
+
+    deleted = await db.delete_lecture(lecture_id, user_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Lecture '{lecture_id}' not found.",
+        )
+
+    return {"deleted": True, "lecture_id": lecture_id}
+
+
 def _build_model_fallback_chain(use_deep_model: bool) -> list[str]:
     """Build a deduplicated ordered fallback chain of Gemini models."""
     candidates = (
@@ -1607,6 +2157,7 @@ async def _generate_plan_with_fallback(
     system_prompt: str,
     user_instruction: str,
     model_chain: list[str],
+    image_mime_type: str = "image/jpeg",
 ) -> tuple[LecturePlan, str]:
     """
     Call official google-genai SDK asynchronously across model_chain with transient 503/429
@@ -1631,7 +2182,7 @@ async def _generate_plan_with_fallback(
         contents.append(
             genai_types.Part.from_bytes(
                 data=image_bytes,
-                mime_type="image/jpeg",
+                mime_type=image_mime_type,
             )
         )
     contents.append(user_instruction)
@@ -2013,6 +2564,36 @@ async def explain_slide(
             user_id=auth.user_id,
             existing_lecture=existing_lecture,
         )
+        # Stage 20: Best-effort cloud PDF storage sync for authenticated users (non-fatal)
+        if (
+            lecture_row is not None
+            and auth.is_authenticated
+            and auth.user_id
+            and db.is_configured()
+            and not lecture_row.get("storage_path")
+        ):
+            try:
+                uploaded_path = await db.upload_user_pdf(
+                    auth.user_id,
+                    file_hash,
+                    pdf_bytes,
+                )
+                if uploaded_path:
+                    await db.update_lecture_storage_path(
+                        str(lecture_row["id"]),
+                        auth.user_id,
+                        uploaded_path,
+                        file_size_bytes=len(pdf_bytes),
+                    )
+                    lecture_row["storage_path"] = uploaded_path
+                    lecture_row["file_size_bytes"] = len(pdf_bytes)
+            except Exception as exc:
+                logger.warning(
+                    "Non-fatal cloud PDF storage sync failed for lecture=%s: %s",
+                    lecture_row.get("id"),
+                    exc,
+                )
+
         lecture_id: Optional[str] = str(lecture_row["id"]) if lecture_row else None
         rag_context = await _retrieve_rag_context(
             lecture_id=lecture_id,
@@ -2509,3 +3090,279 @@ async def ask_free_question(
         lecture_id=None,
         remaining_credits=remaining_credits,
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 20: Camera / Gallery Vision OCR Tutor Route
+# ---------------------------------------------------------------------------
+_ALLOWED_IMAGE_CONTENT_TYPES: set[str] = {
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "application/octet-stream",
+}
+
+
+@app.post(
+    "/api/ask-image",
+    response_model=ExplainSlideWithAudioResponse,
+    summary="Camera/Gallery Vision OCR Tutor: transcribe & solve a photographed problem in 4-6 whiteboard steps + audio",
+)
+async def ask_image_question(
+    file: UploadFile = File(..., description="Photo of a problem, homework, equation, diagram, or code (JPEG/PNG/WebP, max 8 MB)"),
+    question: Optional[str] = Form(default=None, max_length=1000),
+    language: Literal["ar", "en", "auto"] = Form(default="ar"),
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> ExplainSlideWithAudioResponse:
+    if _genai_client is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server misconfiguration: GEMINI_API_KEY is missing.",
+        )
+
+    if file.content_type:
+        norm_ct = file.content_type.lower().split(";")[0].strip()
+        if norm_ct not in _ALLOWED_IMAGE_CONTENT_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported content type '{file.content_type}'. Allowed formats: JPEG, PNG, WebP.",
+            )
+
+    image_bytes, verified_mime = await _read_image_upload_bounded(file, MAX_IMAGE_SIZE_BYTES)
+    cleaned_question = (question or "").strip()
+
+    # Enforce credit balance (2 credits) + guest IP rate limit atomically with refund-on-error
+    remaining_credits, deducted = await _consume_credits_or_raise(
+        auth, cost=CREDIT_COST_IMAGE_OCR
+    )
+
+    try:
+        model_chain = _build_model_fallback_chain(False)
+        system_prompt = build_vision_ocr_system_prompt(language)
+        if cleaned_question:
+            user_instruction = (
+                f"The student uploaded this image and asked: \"{cleaned_question}\"\n"
+                f"Carefully read/transcribe all handwritten or printed math, physics, engineering, medical, "
+                f"chemistry, or code details in the image, then answer and solve step-by-step in 4 to 6 "
+                f"whiteboard steps (mode='whiteboard' for every step, NEVER emit clear_board or bbox). "
+                f"Use clean Unicode math symbols (× ÷ ± √ → ²), choose subject-appropriate visual tools "
+                f"(wb_equation, wb_plot, wb_diagram, wb_table, wb_flow_card, wb_note; use wb_code ONLY for "
+                f"programming topics), keep each step's speech_ar 22 to 42 words, and return a valid LecturePlan JSON."
+            )
+        else:
+            user_instruction = (
+                "Carefully read/transcribe the handwritten or printed problem, equation, diagram, or code in this "
+                "uploaded image, then teach and solve it step-by-step in 4 to 6 whiteboard steps "
+                "(mode='whiteboard' for every step, NEVER emit clear_board or bbox). "
+                "Use clean Unicode math symbols (× ÷ ± √ → ²), choose subject-appropriate visual tools "
+                "(wb_equation, wb_plot, wb_diagram, wb_table, wb_flow_card, wb_note; use wb_code ONLY for "
+                "programming topics), keep each step's speech_ar 22 to 42 words, and return a valid LecturePlan JSON."
+            )
+
+        logger.info(
+            "Vision OCR Q&A | auth=%s | mime=%s | img_kb=%.1f | lang=%s | has_q=%s | rem_credits=%d",
+            auth.user_id or auth.guest_id,
+            verified_mime,
+            len(image_bytes) / 1024.0,
+            language,
+            bool(cleaned_question),
+            remaining_credits,
+        )
+
+        plan, used_model = await _generate_plan_with_fallback(
+            image_bytes=image_bytes,
+            image_mime_type=verified_mime,
+            system_prompt=system_prompt,
+            user_instruction=user_instruction,
+            model_chain=model_chain,
+        )
+    except Exception:
+        await _refund_credits_safe(auth, deducted)
+        raise
+
+    sanitized_plan = _sanitize_plan(
+        plan,
+        "whiteboard",
+        strip_clear_board=True,
+    )
+    step_audio = await _synthesize_plan_audio(sanitized_plan)
+
+    logger.info(
+        "Completed Vision OCR Q&A | used_model=%s | steps=%d | audio_ready=%d/%d | rem_credits=%d",
+        used_model,
+        len(sanitized_plan.steps),
+        sum(1 for a in step_audio if a.audio_base64),
+        len(step_audio),
+        remaining_credits,
+    )
+
+    return ExplainSlideWithAudioResponse(
+        plan=sanitized_plan,
+        slide_image_data_uri="",
+        slide_width=1280,
+        slide_height=720,
+        page_number=1,
+        total_pages=1,
+        step_audio=step_audio,
+        cached=False,
+        lecture_id=None,
+        remaining_credits=remaining_credits,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 20: Saved Whiteboard Sessions CRUD Routes (Authenticated Users Only)
+# ---------------------------------------------------------------------------
+@app.get(
+    "/api/sessions",
+    response_model=BoardSessionListResponse,
+    summary="List the authenticated user's saved whiteboard sessions",
+)
+async def list_board_sessions(
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> BoardSessionListResponse:
+    user_id = _require_authenticated(
+        auth,
+        "يرجى تسجيل الدخول لعرض جلسات السبورة المحفوظة.",
+    )
+    if not db.is_configured():
+        return BoardSessionListResponse(sessions=[], supabase_configured=False)
+
+    rows = await db.list_board_sessions(user_id)
+    return BoardSessionListResponse(
+        sessions=[BoardSessionSummary.model_validate(row) for row in rows],
+        supabase_configured=True,
+    )
+
+
+@app.post(
+    "/api/sessions",
+    response_model=BoardSessionDetail,
+    summary="Create or update a saved whiteboard + chat session for the authenticated user",
+)
+async def save_board_session(
+    payload: SaveBoardSessionRequest,
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> BoardSessionDetail:
+    user_id = _require_authenticated(
+        auth,
+        "يرجى تسجيل الدخول لحفظ جلسات السبورة الخاصة بك.",
+    )
+    if not db.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase session storage is not configured on the server.",
+        )
+
+    _enforce_rate_limit(
+        _session_write_rate_limiter,
+        f"user:{user_id}",
+        "Too many session save requests. Please wait a moment and try again.",
+    )
+
+    if payload.session_id is not None and not _is_valid_uuid(payload.session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id format.",
+        )
+    if payload.active_lecture_id is not None and not _is_valid_uuid(payload.active_lecture_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid active_lecture_id format.",
+        )
+
+    try:
+        saved = await db.upsert_board_session(
+            user_id=user_id,
+            title=payload.title,
+            messages=payload.messages,
+            board_snapshot=payload.board_snapshot,
+            active_lecture_id=payload.active_lecture_id,
+            session_id=payload.session_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    if saved is None:
+        if payload.session_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Board session '{payload.session_id}' not found.",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to save session (maximum {db.MAX_USER_SESSIONS} sessions allowed or storage unavailable).",
+        )
+
+    return BoardSessionDetail.model_validate(saved)
+
+
+@app.get(
+    "/api/sessions/{session_id}",
+    response_model=BoardSessionDetail,
+    summary="Load a full saved whiteboard session owned by the authenticated user",
+)
+async def get_board_session_detail(
+    session_id: str,
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> BoardSessionDetail:
+    user_id = _require_authenticated(
+        auth,
+        "يرجى تسجيل الدخول للوصول إلى جلسات السبورة المحفوظة.",
+    )
+    if not _is_valid_uuid(session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id format.",
+        )
+    if not db.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase session storage is not configured on the server.",
+        )
+
+    row = await db.get_board_session(session_id, user_id)
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Board session '{session_id}' not found.",
+        )
+
+    return BoardSessionDetail.model_validate(row)
+
+
+@app.delete(
+    "/api/sessions/{session_id}",
+    summary="Delete a saved whiteboard session owned by the authenticated user",
+)
+async def delete_board_session_route(
+    session_id: str,
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> dict[str, Any]:
+    user_id = _require_authenticated(
+        auth,
+        "يرجى تسجيل الدخول لإدارة جلسات السبورة المحفوظة.",
+    )
+    if not _is_valid_uuid(session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id format.",
+        )
+    if not db.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Supabase session storage is not configured on the server.",
+        )
+
+    deleted = await db.delete_board_session(session_id, user_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Board session '{session_id}' not found.",
+        )
+
+    return {"deleted": True, "session_id": session_id}
