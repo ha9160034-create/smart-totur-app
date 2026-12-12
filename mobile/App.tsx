@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Image,
   Keyboard,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -23,6 +23,7 @@ import {
 import * as DocumentPicker from "expo-document-picker";
 import * as FileSystem from "expo-file-system/legacy";
 import { useFonts } from "expo-font";
+import * as ImagePicker from "expo-image-picker";
 import {
   setAudioModeAsync,
   useAudioPlayer,
@@ -30,8 +31,21 @@ import {
 } from "expo-audio";
 import type { Session } from "@supabase/supabase-js";
 import { AuthModal } from "./src/components/AuthModal";
+import { ByokProModal, type RedeemResult } from "./src/components/ByokProModal";
 import { CircularWheelPagePicker } from "./src/components/CircularWheelPagePicker";
+import {
+  LibraryModal,
+  type BoardSessionSummary,
+  type CachedPageSummary,
+  type LectureSummary,
+} from "./src/components/LibraryModal";
 import { SmartBoardCanvas } from "./src/components/SmartBoardCanvas";
+import {
+  clearByokKey,
+  loadByokConfig,
+  saveByokKey,
+  setByokEnabled,
+} from "./src/lib/byok";
 import {
   getLocalGuestCredits,
   getOrCreateGuestId,
@@ -71,6 +85,44 @@ interface PickedPdf {
   mimeType: string;
 }
 
+interface PickedImage {
+  uri: string;
+  name: string;
+  mimeType: string;
+}
+
+interface SessionMessageEntry {
+  question: string;
+  summary: string;
+}
+
+interface BoardSnapshotPayload {
+  plan: ExplainSlideResponse["plan"];
+  page_number: number;
+  total_pages: number;
+  slide_width: number;
+  slide_height: number;
+  slide_image_data_uri: string;
+  board_mode?: BoardMode;
+  is_free_mode?: boolean;
+  lecture_id?: string | null;
+}
+
+interface BoardSessionDetail {
+  id: string;
+  title: string;
+  messages: Array<Record<string, unknown>>;
+  board_snapshot: Partial<BoardSnapshotPayload> & Record<string, unknown>;
+  active_lecture_id?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+interface BoardSessionListResponse {
+  sessions: BoardSessionSummary[];
+  supabase_configured: boolean;
+}
+
 interface StepAudioPayload {
   step_id: number;
   audio_base64: string | null;
@@ -82,6 +134,9 @@ interface ExplainSlideWithAudioResponse extends ExplainSlideResponse {
   cached?: boolean;
   lecture_id?: string | null;
   remaining_credits?: number | null;
+  is_admin?: boolean;
+  byok_active?: boolean;
+  user_plan?: "free" | "pro";
 }
 
 interface MeResponse {
@@ -91,11 +146,16 @@ interface MeResponse {
   remaining_credits: number;
   max_credits: number;
   credits_reset_at?: string | null;
+  is_admin?: boolean;
+  byok_active?: boolean;
+  plan?: "free" | "pro";
+  pro_expires_at?: string | null;
 }
 
 interface RequestAuthHeaders {
   accessToken?: string | null;
   guestId?: string | null;
+  userGeminiKey?: string | null;
 }
 
 class ApiRequestError extends Error {
@@ -156,23 +216,9 @@ function applyAuthHeadersToXhr(
   } else if (authHeaders?.guestId) {
     xhr.setRequestHeader("X-Guest-Id", authHeaders.guestId);
   }
-}
-
-interface CachedPageSummary {
-  page_number: number;
-  board_mode: BoardMode;
-  use_deep_model: boolean;
-  title?: string | null;
-  created_at?: string | null;
-}
-
-interface LectureSummary {
-  id: string;
-  title: string;
-  total_pages: number;
-  created_at?: string | null;
-  cached_page_numbers: number[];
-  cached_pages: CachedPageSummary[];
+  if (authHeaders?.userGeminiKey) {
+    xhr.setRequestHeader("X-User-Gemini-Key", authHeaders.userGeminiKey);
+  }
 }
 
 interface RecentLecturesResponse {
@@ -322,11 +368,71 @@ function postJson<T>(
   });
 }
 
+function deleteJson<T>(
+  url: string,
+  timeoutMs: number = REQUEST_TIMEOUT_MS,
+  authHeaders?: RequestAuthHeaders
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("DELETE", url);
+    xhr.timeout = timeoutMs;
+    xhr.setRequestHeader("Accept", "application/json");
+    applyAuthHeadersToXhr(xhr, authHeaders);
+
+    xhr.onload = () => {
+      const rawText = xhr.responseText ?? "";
+      let payload: unknown;
+      try {
+        payload = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        reject(
+          new ApiRequestError(
+            `Unexpected non-JSON response (HTTP ${xhr.status}): ${rawText.slice(0, 140)}`,
+            xhr.status
+          )
+        );
+        return;
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(payload as T);
+        return;
+      }
+
+      reject(parseApiError(xhr.status, payload));
+    };
+
+    xhr.onerror = () => {
+      reject(
+        new Error(
+          `Network request failed. Verify API_BASE_URL (${API_BASE_URL}) and connection.`
+        )
+      );
+    };
+
+    xhr.ontimeout = () => {
+      reject(
+        new Error(
+          `Request timed out after ${timeoutMs / 1000}s. Verify API_BASE_URL (${API_BASE_URL}) and server status.`
+        )
+      );
+    };
+
+    xhr.onabort = () => {
+      reject(new Error("Request was aborted."));
+    };
+
+    xhr.send();
+  });
+}
+
 interface ActiveLectureMeta {
   id: string;
   title: string;
   totalPages: number;
   cachedPages: CachedPageSummary[];
+  hasCloudPdf?: boolean;
 }
 
 interface PdfInfoResponse {
@@ -419,14 +525,22 @@ function TutorWorkspace() {
   );
   const [stepIndex, setStepIndex] = useState<number>(0);
 
-  // Stage 16 Popover & Drawer States
+  // Stage 16 & Stage 20 Popover, Library, & Vision States
   const [optionsMenuOpen, setOptionsMenuOpen] = useState<boolean>(false);
   const [pageWheelOpen, setPageWheelOpen] = useState<boolean>(false);
-  const [recentModalVisible, setRecentModalVisible] = useState<boolean>(false);
-  const [recentLoading, setRecentLoading] = useState<boolean>(false);
-  const [recentError, setRecentError] = useState<string | null>(null);
+  const [imageSourceMenuOpen, setImageSourceMenuOpen] = useState<boolean>(false);
+  const [pickedImage, setPickedImage] = useState<PickedImage | null>(null);
+  const [visionLoading, setVisionLoading] = useState<boolean>(false);
+  const [libraryModalVisible, setLibraryModalVisible] = useState<boolean>(false);
+  const [libraryLoading, setLibraryLoading] = useState<boolean>(false);
+  const [uploadingPdfToLibrary, setUploadingPdfToLibrary] =
+    useState<boolean>(false);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
   const [recentLectures, setRecentLectures] = useState<LectureSummary[]>([]);
+  const [savedSessions, setSavedSessions] = useState<BoardSessionSummary[]>([]);
   const [supabaseConfigured, setSupabaseConfigured] = useState<boolean>(true);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [boardSessionNonce, setBoardSessionNonce] = useState<number>(0);
 
   // Stage 18: Supabase Cloud Auth, Daily Credits (15), & Guest Trial Mode (3)
   const [authSession, setAuthSession] = useState<Session | null>(null);
@@ -437,6 +551,18 @@ function TutorWorkspace() {
   const [authCanDismiss, setAuthCanDismiss] = useState<boolean>(false);
   const guestIdRef = useRef<string>("");
   const authTokenRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const saveSessionQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  // Stage 21: Admin Account, Lawh Pro Plan, & On-Device BYOK Gemini Key
+  const [isAdmin, setIsAdmin] = useState<boolean>(false);
+  const [userPlan, setUserPlan] = useState<"free" | "pro">("free");
+  const [proExpiresAt, setProExpiresAt] = useState<string | null>(null);
+  const [byokApiKey, setByokApiKey] = useState<string>("");
+  const [byokEnabled, setByokEnabledState] = useState<boolean>(false);
+  const [byokProModalVisible, setByokProModalVisible] = useState<boolean>(false);
+  const byokKeyRef = useRef<string>("");
+  const byokEnabledRef = useRef<boolean>(false);
 
   // Unified Bottom Chat Dock State (Free Q&A + Slide Q&A + Explain)
   const [chatInput, setChatInput] = useState<string>("");
@@ -542,6 +668,10 @@ function TutorWorkspace() {
   const getAuthHeaders = (): RequestAuthHeaders => ({
     accessToken: authTokenRef.current,
     guestId: guestIdRef.current || null,
+    userGeminiKey:
+      byokEnabledRef.current && byokKeyRef.current
+        ? byokKeyRef.current
+        : null,
   });
 
   const applyCreditsFromResponse = (nextRemaining?: number | null) => {
@@ -555,15 +685,37 @@ function TutorWorkspace() {
     }
   };
 
+  const applyAccountMetaFromResponse = (
+    resp?: Pick<ExplainSlideWithAudioResponse, "is_admin" | "user_plan"> | null
+  ) => {
+    if (!resp) return;
+    if (typeof resp.is_admin === "boolean") {
+      setIsAdmin(resp.is_admin);
+    }
+    if (resp.user_plan === "pro" || resp.user_plan === "free") {
+      setUserPlan(resp.user_plan);
+    }
+  };
+
   const syncAccountFromServer = async (accessToken: string | null) => {
     try {
       const me = await requestJson<MeResponse>(
         `${API_BASE_URL}/api/me`,
         12_000,
-        { accessToken, guestId: guestIdRef.current || null }
+        {
+          accessToken,
+          guestId: guestIdRef.current || null,
+          userGeminiKey:
+            byokEnabledRef.current && byokKeyRef.current
+              ? byokKeyRef.current
+              : null,
+        }
       );
       setRemainingCredits(me.remaining_credits);
       setMaxCredits(me.max_credits);
+      setIsAdmin(Boolean(me.is_admin));
+      setUserPlan(me.plan === "pro" ? "pro" : "free");
+      setProExpiresAt(me.pro_expires_at ?? null);
       if (!me.authenticated) {
         void setLocalGuestCredits(me.remaining_credits);
       }
@@ -574,6 +726,13 @@ function TutorWorkspace() {
 
   const handleApiError = (err: unknown, fallbackMessage: string) => {
     if (err instanceof ApiRequestError) {
+      if (
+        err.code === "INVALID_USER_API_KEY" ||
+        err.code === "USER_API_KEY_QUOTA"
+      ) {
+        setError(err.message);
+        return;
+      }
       if (typeof err.remainingCredits === "number") {
         applyCreditsFromResponse(err.remainingCredits);
       }
@@ -588,6 +747,9 @@ function TutorWorkspace() {
       if (err.code === "INVALID_TOKEN") {
         authTokenRef.current = null;
         setAuthSession(null);
+        setIsAdmin(false);
+        setUserPlan("free");
+        setProExpiresAt(null);
         void supabase.auth.signOut().catch(() => {});
         setAuthPromptReason(err.message);
         setAuthCanDismiss(true);
@@ -598,13 +760,20 @@ function TutorWorkspace() {
     setError(err instanceof Error ? err.message : fallbackMessage);
   };
 
-  // Stage 18: Restore persistent SecureStore Supabase session & sync daily/guest credits
+  // Stage 18 + Stage 21: Restore persistent SecureStore Supabase session, BYOK key, & sync account/credits
   useEffect(() => {
     let mounted = true;
     const bootstrapAuth = async () => {
       const gid = await getOrCreateGuestId();
       guestIdRef.current = gid;
       const localGuest = await getLocalGuestCredits();
+
+      const byokCfg = await loadByokConfig();
+      if (!mounted) return;
+      byokKeyRef.current = byokCfg.apiKey;
+      byokEnabledRef.current = byokCfg.enabled;
+      setByokApiKey(byokCfg.apiKey);
+      setByokEnabledState(byokCfg.enabled);
 
       const { data } = await supabase.auth.getSession();
       if (!mounted) return;
@@ -619,9 +788,14 @@ function TutorWorkspace() {
         setAuthModalVisible(false);
         void syncAccountFromServer(sess.access_token);
       } else {
+        setIsAdmin(false);
+        setUserPlan("free");
+        setProExpiresAt(null);
         setMaxCredits(MAX_GUEST_CREDITS);
         setRemainingCredits(localGuest);
-        setAuthCanDismiss(localGuest > 0);
+        setAuthCanDismiss(
+          localGuest > 0 || Boolean(byokCfg.enabled && byokCfg.apiKey)
+        );
         setAuthModalVisible(true);
         void syncAccountFromServer(null);
       }
@@ -639,6 +813,9 @@ function TutorWorkspace() {
         setAuthModalVisible(false);
         void syncAccountFromServer(nextSession.access_token);
       } else {
+        setIsAdmin(false);
+        setUserPlan("free");
+        setProExpiresAt(null);
         setMaxCredits(MAX_GUEST_CREDITS);
         void getLocalGuestCredits().then((localRem) => {
           if (mounted) setRemainingCredits(localRem);
@@ -653,17 +830,99 @@ function TutorWorkspace() {
     };
   }, []);
 
+  const setActiveSessionTracking = (nextId: string | null) => {
+    activeSessionIdRef.current = nextId;
+    setActiveSessionId(nextId);
+  };
+
   const handleOpenAuthModal = (reason: string | null = null, dismissible = true) => {
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
     setAuthPromptReason(reason);
     setAuthCanDismiss(dismissible);
     setAuthModalVisible(true);
   };
 
+  const handleOpenByokProModal = () => {
+    setOptionsMenuOpen(false);
+    setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
+    setByokProModalVisible(true);
+  };
+
+  const handleSaveByokKey = async (rawKey: string) => {
+    const saved = await saveByokKey(rawKey, true);
+    byokKeyRef.current = saved.apiKey;
+    byokEnabledRef.current = saved.enabled;
+    setByokApiKey(saved.apiKey);
+    setByokEnabledState(saved.enabled);
+    await syncAccountFromServer(authTokenRef.current);
+  };
+
+  const handleToggleByokEnabled = async (next: boolean) => {
+    const effectiveNext = Boolean(next && byokKeyRef.current);
+    await setByokEnabled(effectiveNext);
+    byokEnabledRef.current = effectiveNext;
+    setByokEnabledState(effectiveNext);
+    await syncAccountFromServer(authTokenRef.current);
+  };
+
+  const handleClearByokKey = async () => {
+    await clearByokKey();
+    byokKeyRef.current = "";
+    byokEnabledRef.current = false;
+    setByokApiKey("");
+    setByokEnabledState(false);
+    await syncAccountFromServer(authTokenRef.current);
+  };
+
+  const handleRedeemCode = async (code: string): Promise<RedeemResult> => {
+    const cleaned = code.trim();
+    try {
+      const resp = await postJson<{
+        success: boolean;
+        plan: "free" | "pro";
+        pro_expires_at?: string | null;
+        message: string;
+      }>(
+        `${API_BASE_URL}/api/subscription/redeem`,
+        { code: cleaned },
+        20_000,
+        getAuthHeaders()
+      );
+      if (resp.plan === "pro" || resp.plan === "free") {
+        setUserPlan(resp.plan);
+      }
+      setProExpiresAt(resp.pro_expires_at ?? null);
+      await syncAccountFromServer(authTokenRef.current);
+      return {
+        success: Boolean(resp.success),
+        plan: resp.plan,
+        pro_expires_at: resp.pro_expires_at ?? null,
+        message: resp.message,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError && err.code === "AUTH_REQUIRED") {
+        setByokProModalVisible(false);
+        handleOpenAuthModal(err.message, true);
+      }
+      return {
+        success: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "تعذر تفعيل الكود. تحقق من الاتصال وحاول مجدداً. • Failed to redeem code.",
+      };
+    }
+  };
+
   const handleSignOut = async () => {
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
+    setLibraryModalVisible(false);
+    setByokProModalVisible(false);
     try {
       await supabase.auth.signOut();
     } catch {
@@ -671,14 +930,21 @@ function TutorWorkspace() {
     }
     authTokenRef.current = null;
     setAuthSession(null);
+    setIsAdmin(false);
+    setUserPlan("free");
+    setProExpiresAt(null);
     setRecentLectures([]);
+    setSavedSessions([]);
     setActiveLectureMeta(null);
+    setActiveSessionTracking(null);
     handleClearBoard();
     const localGuest = await getLocalGuestCredits();
     setMaxCredits(MAX_GUEST_CREDITS);
     setRemainingCredits(localGuest);
     setAuthPromptReason(null);
-    setAuthCanDismiss(localGuest > 0);
+    setAuthCanDismiss(
+      localGuest > 0 || Boolean(byokEnabledRef.current && byokKeyRef.current)
+    );
     setAuthModalVisible(true);
   };
 
@@ -851,6 +1117,9 @@ function TutorWorkspace() {
   const handleClearBoard = () => {
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
+    setPickedImage(null);
+    setActiveSessionTracking(null);
     shouldAutoPlayRef.current = false;
     setIsPlaying(false);
     advancedFromStepRef.current = 0;
@@ -885,6 +1154,7 @@ function TutorWorkspace() {
     setError(null);
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: "application/pdf",
@@ -905,6 +1175,8 @@ function TutorWorkspace() {
 
       const pickSeq = ++pdfPickSeqRef.current;
       pageSummariesRef.current.clear();
+      setPickedImage(null);
+      setActiveSessionTracking(null);
       setPdfFile(nextPdf);
       setActiveLectureMeta(null);
       setIsFreeMode(false);
@@ -936,6 +1208,168 @@ function TutorWorkspace() {
         err instanceof Error ? err.message : "Failed to select PDF file."
       );
     }
+  };
+
+  const handlePickImage = async (source: "camera" | "library") => {
+    setImageSourceMenuOpen(false);
+    setOptionsMenuOpen(false);
+    setPageWheelOpen(false);
+    setError(null);
+
+    try {
+      if (source === "camera") {
+        const perm = await ImagePicker.requestCameraPermissionsAsync();
+        if (!perm.granted) {
+          setError(
+            "يرجى السماح للَوح بالوصول إلى الكاميرا من إعدادات الجهاز • Please grant camera permission in device settings."
+          );
+          return;
+        }
+        const captured = await ImagePicker.launchCameraAsync({
+          mediaTypes: ["images"],
+          quality: 0.8,
+        });
+        if (captured.canceled || !captured.assets || captured.assets.length === 0) {
+          return;
+        }
+        const asset = captured.assets[0];
+        const lowerUri = asset.uri.toLowerCase();
+        const mimeType =
+          asset.mimeType ||
+          (lowerUri.endsWith(".png")
+            ? "image/png"
+            : lowerUri.endsWith(".webp")
+              ? "image/webp"
+              : "image/jpeg");
+        const defaultName =
+          mimeType === "image/png"
+            ? "problem.png"
+            : mimeType === "image/webp"
+              ? "problem.webp"
+              : "problem.jpg";
+        setPickedImage({
+          uri: asset.uri,
+          name: asset.fileName || defaultName,
+          mimeType,
+        });
+      } else {
+        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!perm.granted) {
+          setError(
+            "يرجى السماح للَوح بالوصول إلى معرض الصور من إعدادات الجهاز • Please grant photo library permission in device settings."
+          );
+          return;
+        }
+        const picked = await ImagePicker.launchImageLibraryAsync({
+          mediaTypes: ["images"],
+          quality: 0.8,
+          allowsMultipleSelection: false,
+        });
+        if (picked.canceled || !picked.assets || picked.assets.length === 0) {
+          return;
+        }
+        const asset = picked.assets[0];
+        const lowerUri = asset.uri.toLowerCase();
+        const mimeType =
+          asset.mimeType ||
+          (lowerUri.endsWith(".png")
+            ? "image/png"
+            : lowerUri.endsWith(".webp")
+              ? "image/webp"
+              : "image/jpeg");
+        const defaultName =
+          mimeType === "image/png"
+            ? "problem.png"
+            : mimeType === "image/webp"
+              ? "problem.webp"
+              : "problem.jpg";
+        setPickedImage({
+          uri: asset.uri,
+          name: asset.fileName || defaultName,
+          mimeType,
+        });
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "تعذر فتح الكاميرا أو الصور • Failed to pick image."
+      );
+    }
+  };
+
+  const buildTurnSummary = (data: ExplainSlideWithAudioResponse): string =>
+    [
+      data.plan.title,
+      ...data.plan.steps
+        .slice(0, 4)
+        .map((s) => s.speech_ar.trim().slice(0, 95)),
+    ]
+      .filter(Boolean)
+      .join(" | ")
+      .slice(0, 420);
+
+  const autoSaveCurrentSession = (
+    nextResult: ExplainSlideWithAudioResponse,
+    messages: SessionMessageEntry[],
+    lectureId: string | null,
+    overrides?: { boardMode?: BoardMode; isFreeMode?: boolean }
+  ): Promise<void> => {
+    if (!authTokenRef.current) {
+      return Promise.resolve();
+    }
+
+    const effectiveBoardMode = overrides?.boardMode ?? boardMode;
+    const effectiveIsFreeMode = overrides?.isFreeMode ?? isFreeMode;
+    const safeTitle = (nextResult.plan?.title || "جلسة لَوح").trim().slice(0, 200) || "جلسة لَوح";
+    const safeMessages = messages.slice(-50).map((m) => ({
+      question: String(m.question ?? "").slice(0, 1000),
+      summary: String(m.summary ?? "").slice(0, 600),
+    }));
+
+    // Keep board_snapshot compact (~5-30 KB): never store audio_base64 and drop >400KB slide images
+    const boardSnapshot: BoardSnapshotPayload = {
+      plan: nextResult.plan,
+      page_number: nextResult.page_number,
+      total_pages: nextResult.total_pages,
+      slide_width: nextResult.slide_width,
+      slide_height: nextResult.slide_height,
+      slide_image_data_uri:
+        (nextResult.slide_image_data_uri?.length ?? 0) < 400_000
+          ? nextResult.slide_image_data_uri
+          : "",
+      board_mode: effectiveBoardMode,
+      is_free_mode: effectiveIsFreeMode,
+      lecture_id: lectureId ?? null,
+    };
+
+    const queued = saveSessionQueueRef.current
+      .catch(() => {})
+      .then(async () => {
+        if (!authTokenRef.current) return;
+        try {
+          const saved = await postJson<BoardSessionDetail>(
+            `${API_BASE_URL}/api/sessions`,
+            {
+              session_id: activeSessionIdRef.current,
+              title: safeTitle,
+              messages: safeMessages,
+              board_snapshot: boardSnapshot,
+              active_lecture_id: lectureId ?? null,
+            },
+            20_000,
+            getAuthHeaders()
+          );
+          if (saved?.id) {
+            setActiveSessionTracking(saved.id);
+          }
+        } catch {
+          // Silent background persistence — never interrupt active learning
+        }
+      });
+
+    saveSessionQueueRef.current = queued;
+    return queued;
   };
 
   const preCacheStepAudios = async (
@@ -978,7 +1412,10 @@ function TutorWorkspace() {
     );
   };
 
-  const activateSlideResponse = async (data: ExplainSlideWithAudioResponse) => {
+  const activateSlideResponse = async (
+    data: ExplainSlideWithAudioResponse,
+    options?: { forceFreeMode?: boolean }
+  ) => {
     if (!data.plan?.steps?.length) {
       throw new Error("Server returned a LecturePlan with zero steps.");
     }
@@ -1012,11 +1449,13 @@ function TutorWorkspace() {
       stampedInitialData.step_audio
     );
 
-    if (stampedInitialData.total_pages >= 1 && !isFreeMode) {
+    const effectiveFreeMode = options?.forceFreeMode ?? isFreeMode;
+    if (stampedInitialData.total_pages >= 1 && !effectiveFreeMode) {
       setTotalPages(stampedInitialData.total_pages);
       setSelectedPage(stampedInitialData.page_number);
     }
     applyCreditsFromResponse(stampedInitialData.remaining_credits);
+    applyAccountMetaFromResponse(stampedInitialData);
 
     shouldAutoPlayRef.current = true;
     advancedFromStepRef.current = 0;
@@ -1026,6 +1465,136 @@ function TutorWorkspace() {
     setStepIndex(0);
     setReplayToken((t) => t + 1);
     return stampedInitialData;
+  };
+
+  const handleAskImage = async (
+    image: PickedImage,
+    optionalQuestion?: string
+  ) => {
+    if (loading || askLoading) return;
+    const cleanedQuestion = (optionalQuestion ?? "").trim();
+
+    Keyboard.dismiss();
+    setImageSourceMenuOpen(false);
+    setOptionsMenuOpen(false);
+    setPageWheelOpen(false);
+    shouldAutoPlayRef.current = false;
+    setIsPlaying(false);
+    advancedFromStepRef.current = 0;
+    try {
+      player.pause();
+    } catch {
+      // Ignore if idle
+    }
+
+    setLoading(true);
+    setVisionLoading(true);
+    setError(null);
+    pdfPickSeqRef.current += 1;
+    setPdfFile(null);
+    setActiveLectureMeta(null);
+    setTotalPages(null);
+    setSelectedPage(1);
+    setActiveSessionTracking(null);
+    setIsFreeMode(true);
+    setBoardMode("whiteboard");
+    freeHistoryRef.current = [];
+
+    try {
+      const formData = new FormData();
+      formData.append("file", {
+        uri: image.uri,
+        name: image.name || "problem.jpg",
+        type: image.mimeType || "image/jpeg",
+      } as any);
+      if (cleanedQuestion) {
+        formData.append("question", cleanedQuestion);
+      }
+      formData.append("language", "ar");
+
+      const data = await new Promise<ExplainSlideWithAudioResponse>(
+        (resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", `${API_BASE_URL}/api/ask-image`);
+          xhr.timeout = REQUEST_TIMEOUT_MS;
+          // IMPORTANT: Never set Content-Type manually for multipart FormData in React Native XHR
+          xhr.setRequestHeader("Accept", "application/json");
+          applyAuthHeadersToXhr(xhr, getAuthHeaders());
+
+          xhr.onload = () => {
+            const rawText = xhr.responseText ?? "";
+            let payload: unknown;
+            try {
+              payload = JSON.parse(rawText);
+            } catch {
+              reject(
+                new ApiRequestError(
+                  `Unexpected non-JSON response (HTTP ${xhr.status}): ${rawText.slice(0, 140)}`,
+                  xhr.status
+                )
+              );
+              return;
+            }
+
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve(payload as ExplainSlideWithAudioResponse);
+              return;
+            }
+
+            reject(parseApiError(xhr.status, payload));
+          };
+
+          xhr.onerror = () => {
+            reject(
+              new Error(
+                `Network request failed. Verify API_BASE_URL (${API_BASE_URL}) and connection.`
+              )
+            );
+          };
+
+          xhr.ontimeout = () => {
+            reject(
+              new Error(
+                `Request timed out after ${REQUEST_TIMEOUT_MS / 1000}s. Verify API_BASE_URL (${API_BASE_URL}) and server status.`
+              )
+            );
+          };
+
+          xhr.onabort = () => {
+            reject(new Error("Request was aborted."));
+          };
+
+          xhr.send(formData);
+        }
+      );
+
+      if (!data.plan?.steps?.length) {
+        throw new Error("Server returned an empty photo explanation.");
+      }
+
+      const turnSummary = buildTurnSummary(data);
+      freeHistoryRef.current = [
+        {
+          question: cleanedQuestion || "شرح مسألة من صورة",
+          summary: turnSummary,
+        },
+      ];
+
+      setPickedImage(null);
+      setChatInput("");
+      const activated = await activateSlideResponse(data, {
+        forceFreeMode: true,
+      });
+      void autoSaveCurrentSession(activated, freeHistoryRef.current, null, {
+        boardMode: "whiteboard",
+        isFreeMode: true,
+      });
+    } catch (err) {
+      handleApiError(err, "Failed to analyze photo.");
+    } finally {
+      setLoading(false);
+      setVisionLoading(false);
+    }
   };
 
   const handleStartFreeAsk = async (questionText?: string) => {
@@ -1045,6 +1614,7 @@ function TutorWorkspace() {
 
     setLoading(true);
     setError(null);
+    setActiveSessionTracking(null);
     setIsFreeMode(true);
     setBoardMode("whiteboard");
     freeHistoryRef.current = [];
@@ -1065,17 +1635,17 @@ function TutorWorkspace() {
         throw new Error("Server returned an empty explanation.");
       }
 
-      const turnSummary = [
-        data.plan.title,
-        ...data.plan.steps.slice(0, 4).map((s) => s.speech_ar.trim().slice(0, 95)),
-      ]
-        .filter(Boolean)
-        .join(" | ")
-        .slice(0, 420);
+      const turnSummary = buildTurnSummary(data);
       freeHistoryRef.current = [{ question: cleanedQuestion, summary: turnSummary }];
 
       setChatInput("");
-      await activateSlideResponse(data);
+      const activated = await activateSlideResponse(data, {
+        forceFreeMode: true,
+      });
+      void autoSaveCurrentSession(activated, freeHistoryRef.current, null, {
+        boardMode: "whiteboard",
+        isFreeMode: true,
+      });
     } catch (err) {
       handleApiError(err, "Failed to answer question.");
     } finally {
@@ -1150,17 +1720,11 @@ function TutorWorkspace() {
         throw new Error("Server returned an empty Q&A explanation.");
       }
 
+      const qaSummary = buildTurnSummary(qaData);
       if (askFreeSession) {
-        const turnSummary = [
-          qaData.plan.title,
-          ...qaData.plan.steps.slice(0, 3).map((s) => s.speech_ar.trim().slice(0, 95)),
-        ]
-          .filter(Boolean)
-          .join(" | ")
-          .slice(0, 420);
         freeHistoryRef.current = [
           ...freeHistoryRef.current.slice(-5),
-          { question: cleanedQuestion, summary: turnSummary },
+          { question: cleanedQuestion, summary: qaSummary },
         ];
       }
 
@@ -1198,32 +1762,52 @@ function TutorWorkspace() {
         alignedAudioPayloads
       );
 
+      const mergedResult: ExplainSlideWithAudioResponse = {
+        ...activeResult,
+        plan: {
+          ...activeResult.plan,
+          steps: [...activeResult.plan.steps, ...renumberedSteps],
+          quiz_question_ar:
+            qaData.plan.quiz_question_ar || activeResult.plan.quiz_question_ar,
+          sources: qaData.plan.sources ?? activeResult.plan.sources,
+        },
+        step_audio: [
+          ...(activeResult.step_audio ?? []),
+          ...alignedAudioPayloads,
+        ],
+      };
+
       setChatInput("");
       shouldAutoPlayRef.current = true;
       advancedFromStepRef.current = startIndex;
       setIsPlaying(Boolean(newCachedUris[0]));
 
-      setResult((prev) => {
-        const base = prev ?? activeResult;
-        if (!base) return prev;
-        return {
-          ...base,
-          plan: {
-            ...base.plan,
-            steps: [...base.plan.steps, ...renumberedSteps],
-            quiz_question_ar:
-              qaData.plan.quiz_question_ar || base.plan.quiz_question_ar,
-            sources: qaData.plan.sources ?? base.plan.sources,
-          },
-          step_audio: [
-            ...(base.step_audio ?? []),
-            ...alignedAudioPayloads,
-          ],
-        };
-      });
+      setResult(mergedResult);
       applyCreditsFromResponse(qaData.remaining_credits);
+      applyAccountMetaFromResponse(qaData);
       setStepAudioUris((prev) => [...prev, ...newCachedUris]);
       setStepIndex(startIndex);
+
+      const sessionMessages: SessionMessageEntry[] = askFreeSession
+        ? freeHistoryRef.current
+        : [
+            ...freeHistoryRef.current.slice(-11),
+            { question: cleanedQuestion, summary: qaSummary },
+          ];
+      if (!askFreeSession) {
+        freeHistoryRef.current = sessionMessages;
+      }
+      void autoSaveCurrentSession(
+        mergedResult,
+        sessionMessages,
+        askFreeSession
+          ? null
+          : (mergedResult.lecture_id ?? activeLectureMeta?.id ?? null),
+        {
+          boardMode: askFreeSession ? "whiteboard" : boardMode,
+          isFreeMode: askFreeSession,
+        }
+      );
     } catch (err) {
       handleApiError(err, "Failed to answer question.");
     } finally {
@@ -1231,40 +1815,508 @@ function TutorWorkspace() {
     }
   };
 
-  const fetchRecentLectures = async () => {
-    setRecentLoading(true);
-    setRecentError(null);
+  const fetchLibraryData = async () => {
+    setLibraryLoading(true);
+    setLibraryError(null);
+    const headers = getAuthHeaders();
+    const isSignedIn = Boolean(headers.accessToken);
+
     try {
-      const payload = await requestJson<RecentLecturesResponse>(
-        `${API_BASE_URL}/api/lectures`,
-        REQUEST_TIMEOUT_MS,
-        getAuthHeaders()
-      );
-      setRecentLectures(payload.lectures ?? []);
-      setSupabaseConfigured(payload.supabase_configured ?? false);
-    } catch (err) {
-      setRecentError(
-        err instanceof Error ? err.message : "Failed to load recent lectures."
-      );
+      const [lecturesOutcome, sessionsOutcome] = await Promise.allSettled([
+        requestJson<RecentLecturesResponse>(
+          `${API_BASE_URL}/api/lectures`,
+          REQUEST_TIMEOUT_MS,
+          headers
+        ),
+        isSignedIn
+          ? requestJson<BoardSessionListResponse>(
+              `${API_BASE_URL}/api/sessions`,
+              REQUEST_TIMEOUT_MS,
+              headers
+            )
+          : Promise.resolve<BoardSessionListResponse>({
+              sessions: [],
+              supabase_configured: false,
+            }),
+      ]);
+
+      let nextConfigured = false;
+      const errors: string[] = [];
+
+      if (lecturesOutcome.status === "fulfilled") {
+        setRecentLectures(lecturesOutcome.value.lectures ?? []);
+        if (lecturesOutcome.value.supabase_configured) {
+          nextConfigured = true;
+        }
+      } else {
+        errors.push(
+          lecturesOutcome.reason instanceof Error
+            ? lecturesOutcome.reason.message
+            : "Failed to load lectures."
+        );
+      }
+
+      if (sessionsOutcome.status === "fulfilled") {
+        setSavedSessions(sessionsOutcome.value.sessions ?? []);
+        if (isSignedIn && sessionsOutcome.value.supabase_configured) {
+          nextConfigured = true;
+        }
+      } else {
+        errors.push(
+          sessionsOutcome.reason instanceof Error
+            ? sessionsOutcome.reason.message
+            : "Failed to load saved sessions."
+        );
+      }
+
+      if (
+        lecturesOutcome.status === "fulfilled" ||
+        (isSignedIn && sessionsOutcome.status === "fulfilled")
+      ) {
+        setSupabaseConfigured(nextConfigured);
+      }
+
+      if (errors.length > 0) {
+        setLibraryError(errors[0]);
+      }
     } finally {
-      setRecentLoading(false);
+      setLibraryLoading(false);
     }
   };
 
-  const handleOpenRecentLectures = () => {
+  const handleOpenLibrary = () => {
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
-    setRecentModalVisible(true);
-    void fetchRecentLectures();
+    setImageSourceMenuOpen(false);
+    setLibraryModalVisible(true);
+    void fetchLibraryData();
+  };
+
+  const handleSelectSession = async (session: BoardSessionSummary) => {
+    setLibraryModalVisible(false);
+    setOptionsMenuOpen(false);
+    setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
+    shouldAutoPlayRef.current = false;
+    setIsPlaying(false);
+    advancedFromStepRef.current = 0;
+    try {
+      player.pause();
+    } catch {
+      // Ignore if idle
+    }
+
+    setLoading(true);
+    setError(null);
+    try {
+      const detail = await requestJson<BoardSessionDetail>(
+        `${API_BASE_URL}/api/sessions/${encodeURIComponent(session.id)}`,
+        REQUEST_TIMEOUT_MS,
+        getAuthHeaders()
+      );
+
+      const snapshot = detail.board_snapshot;
+      const restoredPlan = snapshot?.plan;
+      if (!restoredPlan?.steps?.length) {
+        throw new Error("Saved session does not contain whiteboard steps.");
+      }
+
+      const restoredIsFreeMode =
+        typeof snapshot.is_free_mode === "boolean"
+          ? snapshot.is_free_mode
+          : !detail.active_lecture_id;
+      const restoredBoardMode: BoardMode =
+        snapshot.board_mode === "auto" ||
+        snapshot.board_mode === "whiteboard" ||
+        snapshot.board_mode === "pdf_overlay"
+          ? snapshot.board_mode
+          : restoredIsFreeMode
+            ? "whiteboard"
+            : "auto";
+
+      const restoredResult: ExplainSlideWithAudioResponse = {
+        plan: {
+          ...restoredPlan,
+          steps: restoredPlan.steps.map((step) => ({
+            ...step,
+            turnIndex: step.turnIndex ?? 0,
+          })),
+        },
+        page_number:
+          typeof snapshot.page_number === "number" && snapshot.page_number >= 1
+            ? snapshot.page_number
+            : 1,
+        total_pages:
+          typeof snapshot.total_pages === "number" && snapshot.total_pages >= 1
+            ? snapshot.total_pages
+            : 1,
+        slide_width:
+          typeof snapshot.slide_width === "number" && snapshot.slide_width > 0
+            ? snapshot.slide_width
+            : 1280,
+        slide_height:
+          typeof snapshot.slide_height === "number" && snapshot.slide_height > 0
+            ? snapshot.slide_height
+            : 720,
+        slide_image_data_uri:
+          typeof snapshot.slide_image_data_uri === "string"
+            ? snapshot.slide_image_data_uri
+            : "",
+        lecture_id:
+          detail.active_lecture_id ??
+          (typeof snapshot.lecture_id === "string" ? snapshot.lecture_id : null),
+        step_audio: [],
+      };
+
+      const restoredMessages: SessionMessageEntry[] = Array.isArray(detail.messages)
+        ? detail.messages
+            .map((entry) => {
+              const q =
+                typeof entry.question === "string" ? entry.question : "";
+              const s =
+                typeof entry.summary === "string" ? entry.summary : "";
+              return { question: q, summary: s };
+            })
+            .filter((entry) => entry.question.length > 0 || entry.summary.length > 0)
+        : [];
+      freeHistoryRef.current = restoredMessages;
+
+      const linkedLectureId = detail.active_lecture_id ?? restoredResult.lecture_id;
+      const matchedLecture = linkedLectureId
+        ? recentLectures.find((item) => item.id === linkedLectureId) ?? null
+        : null;
+
+      setPdfFile(null);
+      setPickedImage(null);
+      if (matchedLecture) {
+        setActiveLectureMeta({
+          id: matchedLecture.id,
+          title: matchedLecture.title,
+          totalPages: Math.max(1, matchedLecture.total_pages || 1),
+          cachedPages: matchedLecture.cached_pages ?? [],
+          hasCloudPdf: Boolean(matchedLecture.has_cloud_pdf),
+        });
+        setTotalPages(Math.max(1, matchedLecture.total_pages || 1));
+        setSelectedPage(restoredResult.page_number);
+      } else {
+        setActiveLectureMeta(null);
+        setTotalPages(restoredIsFreeMode ? null : restoredResult.total_pages);
+        setSelectedPage(restoredResult.page_number);
+      }
+
+      setIsFreeMode(restoredIsFreeMode);
+      setBoardMode(restoredBoardMode);
+      setActiveSessionTracking(detail.id);
+      setStepAudioUris([]);
+      setResult(restoredResult);
+      setStepIndex(Math.max(0, restoredResult.plan.steps.length - 1));
+      setBoardSessionNonce((n) => n + 1);
+      setReplayToken((t) => t + 1);
+    } catch (err) {
+      handleApiError(err, "Failed to restore saved whiteboard session.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    setLibraryError(null);
+    try {
+      await deleteJson<{ deleted: boolean; session_id: string }>(
+        `${API_BASE_URL}/api/sessions/${encodeURIComponent(sessionId)}`,
+        REQUEST_TIMEOUT_MS,
+        getAuthHeaders()
+      );
+      setSavedSessions((prev) => prev.filter((item) => item.id !== sessionId));
+      if (activeSessionIdRef.current === sessionId) {
+        setActiveSessionTracking(null);
+      }
+    } catch (err) {
+      if (
+        err instanceof ApiRequestError &&
+        (err.code === "AUTH_REQUIRED" || err.code === "INVALID_TOKEN")
+      ) {
+        setLibraryModalVisible(false);
+        handleApiError(err, err.message);
+      } else {
+        setLibraryError(
+          err instanceof Error ? err.message : "Failed to delete session."
+        );
+      }
+    }
+  };
+
+  const handleOpenCloudLecture = (lecture: LectureSummary) => {
+    setLibraryModalVisible(false);
+    setOptionsMenuOpen(false);
+    setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
+
+    const isSwitchingLecture =
+      activeLectureMeta?.id !== lecture.id || result?.lecture_id !== lecture.id;
+    if (isSwitchingLecture) {
+      shouldAutoPlayRef.current = false;
+      setIsPlaying(false);
+      advancedFromStepRef.current = 0;
+      try {
+        player.pause();
+      } catch {
+        // Ignore if idle
+      }
+      pageSummariesRef.current.clear();
+      setResult(null);
+      setStepAudioUris([]);
+      setStepIndex(0);
+    }
+
+    setPdfFile(null);
+    setPickedImage(null);
+    setActiveSessionTracking(null);
+    setActiveLectureMeta({
+      id: lecture.id,
+      title: lecture.title,
+      totalPages: Math.max(1, lecture.total_pages || 1),
+      cachedPages: lecture.cached_pages ?? [],
+      hasCloudPdf: Boolean(lecture.has_cloud_pdf),
+    });
+    setTotalPages(Math.max(1, lecture.total_pages || 1));
+    setSelectedPage(1);
+    setIsFreeMode(false);
+    setBoardMode("auto");
+    freeHistoryRef.current = [];
+  };
+
+  const handleExplainCloudLecture = async (
+    lectureId: string,
+    pageNumber: number
+  ): Promise<ExplainSlideWithAudioResponse | null> => {
+    const safePage = Math.max(1, Math.floor(pageNumber));
+
+    shouldAutoPlayRef.current = false;
+    setIsPlaying(false);
+    advancedFromStepRef.current = 0;
+    try {
+      player.pause();
+    } catch {
+      // Ignore if idle
+    }
+
+    setIsFreeMode(false);
+    freeHistoryRef.current = [];
+    setLoading(true);
+    setError(null);
+
+    try {
+      const body: Record<string, unknown> = {
+        page_number: safePage,
+        board_mode: boardMode,
+        use_deep_model: useDeepModel,
+      };
+      if (safePage > 1) {
+        const prevSummary = pageSummariesRef.current.get(safePage - 1);
+        if (prevSummary) {
+          body.prev_page_summary = prevSummary;
+        }
+      }
+
+      const data = await postJson<ExplainSlideWithAudioResponse>(
+        `${API_BASE_URL}/api/lectures/${encodeURIComponent(lectureId)}/explain`,
+        body,
+        REQUEST_TIMEOUT_MS,
+        getAuthHeaders()
+      );
+
+      const activated = await activateSlideResponse(data, {
+        forceFreeMode: false,
+      });
+
+      const nextCachedEntry: CachedPageSummary = {
+        page_number: safePage,
+        board_mode: boardMode,
+        use_deep_model: useDeepModel,
+        title: activated.plan.title,
+      };
+      setActiveLectureMeta((prev) => {
+        if (!prev || prev.id !== lectureId) return prev;
+        const alreadyCached = prev.cachedPages.some(
+          (cp) =>
+            cp.page_number === safePage &&
+            cp.board_mode === boardMode &&
+            cp.use_deep_model === useDeepModel
+        );
+        if (alreadyCached) return prev;
+        return {
+          ...prev,
+          cachedPages: [...prev.cachedPages, nextCachedEntry],
+        };
+      });
+
+      const lectureLabel = activeLectureMeta?.title || activated.plan.title;
+      void autoSaveCurrentSession(
+        activated,
+        [
+          {
+            question: `${lectureLabel} • P.${safePage}`,
+            summary: buildTurnSummary(activated),
+          },
+        ],
+        activated.lecture_id ?? lectureId,
+        { boardMode, isFreeMode: false }
+      );
+
+      return activated;
+    } catch (err) {
+      handleApiError(err, "Failed to explain cloud lecture page.");
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUploadPdfToLibrary = async () => {
+    if (uploadingPdfToLibrary) return;
+    if (!authTokenRef.current) {
+      setLibraryModalVisible(false);
+      handleOpenAuthModal(
+        "سجّل الدخول لحفظ ملفات PDF في مكتبتك السحابية • Sign in to save PDFs to your cloud library.",
+        true
+      );
+      return;
+    }
+
+    setLibraryError(null);
+    try {
+      const picked = await DocumentPicker.getDocumentAsync({
+        type: "application/pdf",
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+
+      if (picked.canceled || !picked.assets || picked.assets.length === 0) {
+        return;
+      }
+
+      const asset = picked.assets[0];
+      setUploadingPdfToLibrary(true);
+
+      const formData = new FormData();
+      formData.append("file", {
+        uri: asset.uri,
+        name: asset.name ?? "lecture.pdf",
+        type: "application/pdf",
+      } as any);
+
+      await new Promise<LectureSummary>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", `${API_BASE_URL}/api/lectures/upload`);
+        xhr.timeout = REQUEST_TIMEOUT_MS;
+        xhr.setRequestHeader("Accept", "application/json");
+        applyAuthHeadersToXhr(xhr, getAuthHeaders());
+
+        xhr.onload = () => {
+          const rawText = xhr.responseText ?? "";
+          let payload: unknown;
+          try {
+            payload = JSON.parse(rawText);
+          } catch {
+            reject(
+              new ApiRequestError(
+                `Unexpected non-JSON response (HTTP ${xhr.status}): ${rawText.slice(0, 140)}`,
+                xhr.status
+              )
+            );
+            return;
+          }
+
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(payload as LectureSummary);
+            return;
+          }
+
+          reject(parseApiError(xhr.status, payload));
+        };
+
+        xhr.onerror = () => {
+          reject(
+            new Error(
+              `Network request failed. Verify API_BASE_URL (${API_BASE_URL}) and connection.`
+            )
+          );
+        };
+
+        xhr.ontimeout = () => {
+          reject(
+            new Error(
+              `Upload timed out after ${REQUEST_TIMEOUT_MS / 1000}s.`
+            )
+          );
+        };
+
+        xhr.onabort = () => {
+          reject(new Error("Upload was aborted."));
+        };
+
+        xhr.send(formData);
+      });
+
+      await fetchLibraryData();
+    } catch (err) {
+      if (
+        err instanceof ApiRequestError &&
+        (err.code === "AUTH_REQUIRED" || err.code === "INVALID_TOKEN")
+      ) {
+        setLibraryModalVisible(false);
+        handleApiError(err, err.message);
+      } else {
+        setLibraryError(
+          err instanceof Error ? err.message : "Failed to upload PDF to library."
+        );
+      }
+    } finally {
+      setUploadingPdfToLibrary(false);
+    }
+  };
+
+  const handleDeleteLecture = async (lectureId: string) => {
+    setLibraryError(null);
+    try {
+      await deleteJson<{ deleted: boolean; lecture_id: string }>(
+        `${API_BASE_URL}/api/lectures/${encodeURIComponent(lectureId)}`,
+        REQUEST_TIMEOUT_MS,
+        getAuthHeaders()
+      );
+      setRecentLectures((prev) => prev.filter((item) => item.id !== lectureId));
+      if (activeLectureMeta?.id === lectureId) {
+        setActiveLectureMeta(null);
+        setTotalPages(null);
+        setSelectedPage(1);
+        setPageWheelOpen(false);
+        setIsFreeMode(true);
+        setBoardMode("whiteboard");
+      }
+    } catch (err) {
+      if (
+        err instanceof ApiRequestError &&
+        (err.code === "AUTH_REQUIRED" || err.code === "INVALID_TOKEN")
+      ) {
+        setLibraryModalVisible(false);
+        handleApiError(err, err.message);
+      } else {
+        setLibraryError(
+          err instanceof Error ? err.message : "Failed to delete lecture."
+        );
+      }
+    }
   };
 
   const handleSelectCachedPage = async (
     lecture: LectureSummary,
     cachedPage: CachedPageSummary
   ) => {
-    setRecentModalVisible(false);
+    setLibraryModalVisible(false);
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
     shouldAutoPlayRef.current = false;
     setIsPlaying(false);
     advancedFromStepRef.current = 0;
@@ -1279,11 +2331,14 @@ function TutorWorkspace() {
     }
 
     setPdfFile(null);
+    setPickedImage(null);
+    setActiveSessionTracking(null);
     setActiveLectureMeta({
       id: lecture.id,
       title: lecture.title,
       totalPages: Math.max(1, lecture.total_pages || 1),
       cachedPages: lecture.cached_pages ?? [],
+      hasCloudPdf: Boolean(lecture.has_cloud_pdf),
     });
     setIsFreeMode(false);
     freeHistoryRef.current = [];
@@ -1305,7 +2360,7 @@ function TutorWorkspace() {
         REQUEST_TIMEOUT_MS,
         getAuthHeaders()
       );
-      await activateSlideResponse(data);
+      await activateSlideResponse(data, { forceFreeMode: false });
     } catch (err) {
       handleApiError(err, "Failed to load cached lecture page.");
     } finally {
@@ -1412,7 +2467,20 @@ function TutorWorkspace() {
         }
       );
 
-      const activated = await activateSlideResponse(data);
+      const activated = await activateSlideResponse(data, {
+        forceFreeMode: false,
+      });
+      void autoSaveCurrentSession(
+        activated,
+        [
+          {
+            question: `${asset.name} • P.${pageNumber}`,
+            summary: buildTurnSummary(activated),
+          },
+        ],
+        activated.lecture_id ?? null,
+        { boardMode, isFreeMode: false }
+      );
       return activated;
     } catch (err) {
       handleApiError(err, "Network request failed.");
@@ -1423,19 +2491,27 @@ function TutorWorkspace() {
   };
 
   /**
-   * Unified Smart Send Router (Stage 16 + Refinement #2):
+   * Unified Smart Send Router (Stage 16 + Refinement #2 + Stage 20 Vision/Cloud PDF):
+   * - Staged photo -> POST /api/ask-image (with optional typed question)
    * - No PDF attached & non-empty text -> /api/ask-free (initial or follow-up)
-   * - PDF attached & empty text -> Explain selectedPage (or load cached page)
-   * - PDF attached & non-empty text:
-   *     * If !result yet (or page changed on local PDF), run handleExplain(selectedPage)
-   *       first to initialize lecture/slide context and IMMEDIATELY chain POST /api/ask
-   *       with the user's typed question so no prompt is ever dropped!
+   * - PDF / Cloud lecture attached & empty text -> Explain selectedPage (local, cached, or cloud PDF)
+   * - PDF / Cloud lecture attached & non-empty text:
+   *     * If !result yet (or page changed on local or cloud PDF), explain selectedPage first
+   *       to initialize slide context and IMMEDIATELY chain POST /api/ask so no prompt is dropped!
    */
   const handleUnifiedSend = async () => {
     if (loading || askLoading) return;
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
     const trimmed = chatInput.trim();
+
+    // Stage 20 Vision OCR: staged photo takes top routing priority
+    if (pickedImage) {
+      await handleAskImage(pickedImage, trimmed);
+      return;
+    }
+
     const attached = Boolean(pdfFile || activeLectureMeta);
 
     if (!attached) {
@@ -1448,7 +2524,7 @@ function TutorWorkspace() {
       return;
     }
 
-    // PDF or cached lecture attached + EMPTY input -> Explain selectedPage
+    // PDF or cloud/cached lecture attached + EMPTY input -> Explain selectedPage
     if (!trimmed) {
       if (pdfFile) {
         await handleExplain(selectedPage);
@@ -1468,9 +2544,14 @@ function TutorWorkspace() {
                 (p) => p.page_number
               ),
               cached_pages: activeLectureMeta.cachedPages,
+              has_cloud_pdf: activeLectureMeta.hasCloudPdf,
             },
             cachedMatch
           );
+          return;
+        }
+        if (activeLectureMeta.hasCloudPdf) {
+          await handleExplainCloudLecture(activeLectureMeta.id, selectedPage);
           return;
         }
         setError(
@@ -1480,10 +2561,8 @@ function TutorWorkspace() {
       return;
     }
 
-    // PDF or cached lecture attached + NON-EMPTY question
+    // Local PDF attached + NON-EMPTY question
     if (pdfFile) {
-      // Refinement #2: Initialize slide/lecture context via handleExplain first when !result
-      // (or when switching to a new page), then immediately chain /api/ask with their question
       const needsExplainFirst =
         !result || isFreeMode || result.page_number !== selectedPage;
       if (needsExplainFirst) {
@@ -1497,9 +2576,25 @@ function TutorWorkspace() {
       return;
     }
 
-    // Cached lecture from Recent + typed question
+    // Cloud or cached lecture from Library + typed question
     if (activeLectureMeta) {
-      if (result && !isFreeMode) {
+      const needsExplainFirst =
+        !result ||
+        isFreeMode ||
+        result.lecture_id !== activeLectureMeta.id ||
+        result.page_number !== selectedPage;
+      if (needsExplainFirst && activeLectureMeta.hasCloudPdf) {
+        const explained = await handleExplainCloudLecture(
+          activeLectureMeta.id,
+          selectedPage
+        );
+        if (explained) {
+          await handleAskQuestion(trimmed, explained, selectedPage);
+        }
+        return;
+      }
+
+      if (result && !isFreeMode && result.lecture_id === activeLectureMeta.id) {
         await handleAskQuestion(trimmed, result, selectedPage);
       } else {
         // Ask directly against the cached lecture's Supabase RAG chunks & page
@@ -1520,7 +2615,15 @@ function TutorWorkspace() {
             getAuthHeaders()
           );
           setChatInput("");
-          await activateSlideResponse(qaData);
+          const activated = await activateSlideResponse(qaData, {
+            forceFreeMode: false,
+          });
+          void autoSaveCurrentSession(
+            activated,
+            [{ question: trimmed, summary: buildTurnSummary(activated) }],
+            activeLectureMeta.id,
+            { boardMode, isFreeMode: false }
+          );
         } catch (err) {
           handleApiError(err, "Failed to answer question.");
         } finally {
@@ -1529,6 +2632,17 @@ function TutorWorkspace() {
       }
     }
   };
+
+  const isByokActive = Boolean(byokEnabled && byokApiKey);
+  const accountStatusSubtitle = isAdmin
+    ? "🛡️ Admin • بلا حدود"
+    : userPlan === "pro"
+      ? "★ لَوح برو • بلا حدود"
+      : isByokActive
+        ? "🔑 وضع BYOK مفعّل"
+        : authSession
+          ? `⚡ ${remainingCredits} / ${maxCredits} daily credits`
+          : `⚡ ${remainingCredits} / ${maxCredits} trial credits left`;
 
   const canGoPrev = stepIndex > 0;
   const canGoNext = stepIndex < steps.length - 1;
@@ -1543,11 +2657,14 @@ function TutorWorkspace() {
   );
   const isBoardModeLocked = !hasAttachedPdf;
   const isBusy = loading || askLoading;
-  const canSend = !isBusy && (hasAttachedPdf || chatInput.trim().length > 0);
+  const canSend =
+    !isBusy &&
+    (hasAttachedPdf || Boolean(pickedImage) || chatInput.trim().length > 0);
 
   const topHudInset = insets.top + 90;
   const activeBottomStackHeight =
     72 + // Unified chat dock
+    (pickedImage ? 54 : 0) + // Staged Vision OCR photo preview chip
     (hasAttachedPdf ? 42 : 0) + // Dynamic PDF filename + P. X / N chip row
     (result && currentStep ? 48 : 0) + // Slim light playback strip
     (result && currentStep && showCaptions ? 92 : 0); // Captions card
@@ -1568,7 +2685,11 @@ function TutorWorkspace() {
       <View style={styles.canvasFullScreen}>
         {result && currentStep ? (
           <SmartBoardCanvas
-            key={isFreeMode ? "board-free-qa" : `board-${result.page_number}`}
+            key={
+              isFreeMode
+                ? `board-free-qa-${boardSessionNonce}`
+                : `board-${result.page_number}-${boardSessionNonce}`
+            }
             steps={steps}
             currentStepIndex={stepIndex}
             slideImageUri={result.slide_image_data_uri}
@@ -1589,6 +2710,7 @@ function TutorWorkspace() {
               Keyboard.dismiss();
               setOptionsMenuOpen(false);
               setPageWheelOpen(false);
+              setImageSourceMenuOpen(false);
             }}
             accessibilityLabel="Open whiteboard paper canvas"
           />
@@ -1596,7 +2718,7 @@ function TutorWorkspace() {
       </View>
 
       {/* ================================================================= */}
-      {/* LAYER 1: Decluttered 2-Pill Top Header (Recent | Options ▾)       */}
+      {/* LAYER 1: Decluttered 2-Pill Top Header (المكتبة | Options ▾)      */}
       {/* ================================================================= */}
       <View
         pointerEvents="box-none"
@@ -1606,46 +2728,73 @@ function TutorWorkspace() {
           pointerEvents="box-none"
           style={[styles.topHudRow, { maxWidth: hudMaxWidth }]}
         >
-          {/* Top-Left: Single Sleek Recent Pill */}
+          {/* Top-Left: Single Sleek Library Pill */}
           <Pressable
             style={styles.headerPillBtn}
-            onPress={handleOpenRecentLectures}
-            accessibilityLabel="Open recent lectures"
+            onPress={handleOpenLibrary}
+            accessibilityLabel="Open library of saved whiteboards and cloud PDFs"
           >
-            <Text style={styles.headerPillIcon}>◷</Text>
-            <Text style={styles.headerPillText}>Recent</Text>
+            <Text style={styles.headerPillIcon}>▤</Text>
+            <Text style={styles.headerPillText}>المكتبة</Text>
           </Pressable>
 
-          {/* Top-Right: Credits / Account Badge + Options ▾ Pill */}
+          {/* Top-Right: Credits / Admin / BYOK / Pro Badge + Options ▾ Pill */}
           <View style={styles.topRightCluster}>
             <Pressable
               style={[
                 styles.creditsBadgePill,
-                !authSession && styles.creditsBadgePillGuest,
+                isAdmin
+                  ? styles.creditsBadgePillAdmin
+                  : isByokActive
+                    ? styles.creditsBadgePillByok
+                    : userPlan === "pro"
+                      ? styles.creditsBadgePillPro
+                      : !authSession && styles.creditsBadgePillGuest,
               ]}
               onPress={() => {
-                if (authSession) {
+                if (isAdmin || isByokActive || userPlan === "pro") {
+                  handleOpenByokProModal();
+                } else if (authSession) {
                   setPageWheelOpen(false);
+                  setImageSourceMenuOpen(false);
                   setOptionsMenuOpen((v) => !v);
                 } else {
                   handleOpenAuthModal(null, remainingCredits > 0);
                 }
               }}
               accessibilityLabel={
-                authSession
-                  ? `${remainingCredits} daily credits remaining`
-                  : `Guest mode, ${remainingCredits} trial credits remaining, tap to sign in`
+                isAdmin
+                  ? "Admin account with unlimited access, tap to view status"
+                  : isByokActive
+                    ? "Personal BYOK Gemini API key active, tap to manage"
+                    : userPlan === "pro"
+                      ? "Lawh Pro active, tap to manage subscription"
+                      : authSession
+                        ? `${remainingCredits} daily credits remaining`
+                        : `Guest mode, ${remainingCredits} trial credits remaining, tap to sign in`
               }
             >
               <Text
                 style={[
                   styles.creditsBadgeText,
-                  !authSession && styles.creditsBadgeTextGuest,
+                  isAdmin
+                    ? styles.creditsBadgeTextAdmin
+                    : isByokActive
+                      ? styles.creditsBadgeTextByok
+                      : userPlan === "pro"
+                        ? styles.creditsBadgeTextPro
+                        : !authSession && styles.creditsBadgeTextGuest,
                 ]}
               >
-                {authSession
-                  ? `⚡ ${remainingCredits}`
-                  : `زائر • ${remainingCredits}⚡`}
+                {isAdmin
+                  ? "Admin • بلا حدود"
+                  : isByokActive
+                    ? "🔑 BYOK"
+                    : userPlan === "pro"
+                      ? "★ Pro"
+                      : authSession
+                        ? `⚡ ${remainingCredits}`
+                        : `زائر • ${remainingCredits}⚡`}
               </Text>
             </Pressable>
 
@@ -1656,6 +2805,7 @@ function TutorWorkspace() {
               ]}
               onPress={() => {
                 setPageWheelOpen(false);
+                setImageSourceMenuOpen(false);
                 setOptionsMenuOpen((v) => !v);
               }}
               accessibilityLabel="Open board options"
@@ -1697,8 +2847,20 @@ function TutorWorkspace() {
                       >
                         {authSession.user.email ?? "Signed In"}
                       </Text>
-                      <Text style={styles.accountCreditsSub}>
-                        ⚡ {remainingCredits} / {maxCredits} daily credits
+                      <Text
+                        style={[
+                          styles.accountCreditsSub,
+                          isAdmin && styles.accountCreditsSubAdmin,
+                          !isAdmin &&
+                            userPlan === "pro" &&
+                            styles.accountCreditsSubPro,
+                          !isAdmin &&
+                            userPlan !== "pro" &&
+                            isByokActive &&
+                            styles.accountCreditsSubByok,
+                        ]}
+                      >
+                        {accountStatusSubtitle}
                       </Text>
                     </View>
                     <Pressable
@@ -1713,13 +2875,23 @@ function TutorWorkspace() {
                   <>
                     <View style={styles.accountInfoCol}>
                       <Text style={styles.accountEmailText}>وضع الزائر • Guest</Text>
-                      <Text style={styles.accountCreditsSub}>
-                        ⚡ {remainingCredits} / {maxCredits} trial credits left
+                      <Text
+                        style={[
+                          styles.accountCreditsSub,
+                          isByokActive && styles.accountCreditsSubByok,
+                        ]}
+                      >
+                        {accountStatusSubtitle}
                       </Text>
                     </View>
                     <Pressable
                       style={styles.signInPillBtn}
-                      onPress={() => handleOpenAuthModal(null, remainingCredits > 0)}
+                      onPress={() =>
+                        handleOpenAuthModal(
+                          null,
+                          remainingCredits > 0 || isByokActive
+                        )
+                      }
                       accessibilityLabel="Sign in or create account"
                     >
                       <Text style={styles.signInPillText}>Sign In</Text>
@@ -1727,6 +2899,20 @@ function TutorWorkspace() {
                   </>
                 )}
               </View>
+
+              <View style={styles.optionsDivider} />
+
+              {/* Stage 21: BYOK API Key & Lawh Pro Settings Entry */}
+              <Pressable
+                style={styles.byokOptionsRow}
+                onPress={handleOpenByokProModal}
+                accessibilityLabel="Open BYOK Gemini API key and Lawh Pro settings"
+              >
+                <Text style={styles.byokOptionsLabel} numberOfLines={2}>
+                  🔑 مفتاح API & لَوح برو • BYOK / Pro
+                </Text>
+                <Text style={styles.byokOptionsChevron}>›</Text>
+              </Pressable>
 
               <View style={styles.optionsDivider} />
 
@@ -1857,13 +3043,15 @@ function TutorWorkspace() {
             <View style={styles.slimStatusPill}>
               <ActivityIndicator size="small" color="#2563EB" />
               <Text style={styles.slimStatusText} numberOfLines={1}>
-                {askLoading
-                  ? "Answering & voicing follow-up..."
-                  : hasAttachedPdf
-                    ? `Analyzing & voicing page ${selectedPage}...`
-                    : freeSearchEnabled
-                      ? "Researching & voicing explanation..."
-                      : "Thinking & voicing explanation..."}
+                {visionLoading
+                  ? "جاري قراءة الصورة وشرحها... • Analyzing photo..."
+                  : askLoading
+                    ? "Answering & voicing follow-up..."
+                    : hasAttachedPdf
+                      ? `Analyzing & voicing page ${selectedPage}...`
+                      : freeSearchEnabled
+                        ? "Researching & voicing explanation..."
+                        : "Thinking & voicing explanation..."}
               </Text>
             </View>
           ) : result && currentStep ? (
@@ -2002,7 +3190,59 @@ function TutorWorkspace() {
             </View>
           )}
 
-          {/* 2D. Unified Bottom Chat Dock (🌐 + اسأل أي سؤال + Circular + + Smart Glowing ↑) */}
+          {/* 2C-2. Floating Camera / Photo Library Chooser Popover (Stage 20 Vision OCR) */}
+          {imageSourceMenuOpen && (
+            <View style={styles.imageSourcePopover}>
+              <Pressable
+                style={styles.imageSourceBtn}
+                onPress={() => void handlePickImage("camera")}
+                accessibilityLabel="Take photo with camera"
+              >
+                <Text style={styles.imageSourceBtnIcon}>📷</Text>
+                <Text style={styles.imageSourceBtnText}>
+                  التقاط صورة • Take Photo
+                </Text>
+              </Pressable>
+
+              <View style={styles.imageSourceDivider} />
+
+              <Pressable
+                style={styles.imageSourceBtn}
+                onPress={() => void handlePickImage("library")}
+                accessibilityLabel="Choose photo from library"
+              >
+                <Text style={styles.imageSourceBtnIcon}>🖼</Text>
+                <Text style={styles.imageSourceBtnText}>
+                  معرض الصور • Photo Library
+                </Text>
+              </Pressable>
+            </View>
+          )}
+
+          {/* 2C-3. Staged Vision OCR Photo Preview Chip */}
+          {pickedImage && (
+            <View style={styles.imagePreviewChip}>
+              <Image
+                source={{ uri: pickedImage.uri }}
+                style={styles.imagePreviewThumb}
+                resizeMode="cover"
+              />
+              <Text style={styles.imagePreviewLabel} numberOfLines={1}>
+                صورة جاهزة للشرح • Photo ready
+              </Text>
+              <Pressable
+                style={styles.imagePreviewClearBtn}
+                onPress={() => setPickedImage(null)}
+                disabled={isBusy}
+                hitSlop={6}
+                accessibilityLabel="Remove staged photo"
+              >
+                <Text style={styles.imagePreviewClearText}>×</Text>
+              </Pressable>
+            </View>
+          )}
+
+          {/* 2D. Unified Bottom Chat Dock (🌐 + اسأل أي سؤال + 📷 + Circular + + Smart Glowing ↑) */}
           <View style={styles.unifiedChatPill}>
             <Pressable
               style={[
@@ -2026,7 +3266,11 @@ function TutorWorkspace() {
             <TextInput
               value={chatInput}
               onChangeText={setChatInput}
-              placeholder="اسأل أي سؤال"
+              placeholder={
+                pickedImage
+                  ? "أضف سؤالاً للصورة (اختياري)..."
+                  : "اسأل أي سؤال"
+              }
               placeholderTextColor="#94A3B8"
               style={styles.unifiedChatInput}
               returnKeyType="send"
@@ -2034,8 +3278,27 @@ function TutorWorkspace() {
               onSubmitEditing={() => void handleUnifiedSend()}
             />
 
-            {/* Side-by-side circular + (PDF Upload) & Smart Glowing ↑ (Send) */}
+            {/* Side-by-side 📷 (Camera/Gallery OCR), + (PDF Upload), & Smart Glowing ↑ (Send) */}
             <View style={styles.dockRightActions}>
+              <Pressable
+                style={[
+                  styles.dockCameraBtn,
+                  (imageSourceMenuOpen || Boolean(pickedImage)) &&
+                    styles.dockCameraBtnActive,
+                  isBusy && styles.dockDisabled,
+                ]}
+                onPress={() => {
+                  Keyboard.dismiss();
+                  setOptionsMenuOpen(false);
+                  setPageWheelOpen(false);
+                  setImageSourceMenuOpen((v) => !v);
+                }}
+                disabled={isBusy}
+                accessibilityLabel="Capture or choose problem photo"
+              >
+                <Text style={styles.dockCameraBtnText}>📷</Text>
+              </Pressable>
+
               <Pressable
                 style={[styles.dockPlusBtn, isBusy && styles.dockDisabled]}
                 onPress={() => void handlePickPdf()}
@@ -2053,9 +3316,11 @@ function TutorWorkspace() {
                 onPress={() => void handleUnifiedSend()}
                 disabled={!canSend}
                 accessibilityLabel={
-                  hasAttachedPdf && !chatInput.trim()
-                    ? `Explain page ${selectedPage}`
-                    : "Send question"
+                  pickedImage
+                    ? "Explain photo on whiteboard"
+                    : hasAttachedPdf && !chatInput.trim()
+                      ? `Explain page ${selectedPage}`
+                      : "Send question"
                 }
               >
                 {isBusy ? (
@@ -2101,105 +3366,59 @@ function TutorWorkspace() {
       />
 
       {/* ================================================================= */}
-      {/* Recent Lectures Slide-Up Modal Drawer (Stage 5 Supabase Cache)    */}
+      {/* LAYER 5: Stage 20 Cloud Library & Saved Whiteboards Modal         */}
       {/* ================================================================= */}
-      <Modal
-        visible={recentModalVisible}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setRecentModalVisible(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Recent Lectures</Text>
-              <View style={styles.modalHeaderActions}>
-                <Pressable
-                  style={styles.modalActionBtn}
-                  onPress={() => void fetchRecentLectures()}
-                  disabled={recentLoading}
-                >
-                  <Text style={styles.modalActionText}>↻ Refresh</Text>
-                </Pressable>
-                <Pressable
-                  style={[styles.modalActionBtn, styles.modalCloseBtn]}
-                  onPress={() => setRecentModalVisible(false)}
-                >
-                  <Text style={styles.modalCloseText}>Close</Text>
-                </Pressable>
-              </View>
-            </View>
+      <LibraryModal
+        visible={libraryModalVisible}
+        isAuthenticated={Boolean(authSession)}
+        supabaseConfigured={supabaseConfigured}
+        loading={libraryLoading}
+        uploadingPdf={uploadingPdfToLibrary}
+        error={libraryError}
+        sessions={savedSessions}
+        lectures={recentLectures}
+        activeSessionId={activeSessionId}
+        activeLectureId={activeLectureMeta?.id ?? null}
+        onClose={() => setLibraryModalVisible(false)}
+        onRefresh={() => void fetchLibraryData()}
+        onSignInPress={() => {
+          setLibraryModalVisible(false);
+          handleOpenAuthModal(null, true);
+        }}
+        onSelectSession={(session) => void handleSelectSession(session)}
+        onDeleteSession={(sessionId) => void handleDeleteSession(sessionId)}
+        onSelectCachedPage={(lecture, cachedPage) =>
+          void handleSelectCachedPage(lecture, cachedPage)
+        }
+        onOpenCloudLecture={handleOpenCloudLecture}
+        onDeleteLecture={(lectureId) => void handleDeleteLecture(lectureId)}
+        onUploadPdfToLibrary={() => void handleUploadPdfToLibrary()}
+      />
 
-            {recentLoading ? (
-              <View style={styles.modalCenter}>
-                <ActivityIndicator size="small" color="#2563EB" />
-                <Text style={styles.modalHint}>Loading saved lectures...</Text>
-              </View>
-            ) : recentError ? (
-              <View style={styles.modalErrorBanner}>
-                <Text style={styles.modalErrorText}>{recentError}</Text>
-              </View>
-            ) : !supabaseConfigured ? (
-              <View style={styles.modalCenter}>
-                <Text style={styles.modalHint}>
-                  Supabase persistence is not configured on the backend yet. Add
-                  SUPABASE_URL and SUPABASE_KEY to backend/.env.
-                </Text>
-              </View>
-            ) : recentLectures.length === 0 ? (
-              <View style={styles.modalCenter}>
-                <Text style={styles.modalHint}>
-                  No cached lectures yet. Upload a PDF and explain a page to
-                  save it here for instant replay.
-                </Text>
-              </View>
-            ) : (
-              <ScrollView
-                style={styles.modalList}
-                contentContainerStyle={styles.modalListContent}
-                showsVerticalScrollIndicator={false}
-              >
-                {recentLectures.map((lecture) => (
-                  <View key={lecture.id} style={styles.lectureCard}>
-                    <View style={styles.lectureCardHeader}>
-                      <Text style={styles.lectureTitle} numberOfLines={2}>
-                        {lecture.title}
-                      </Text>
-                      <Text style={styles.lectureMeta}>
-                        {lecture.total_pages} pages
-                      </Text>
-                    </View>
-
-                    {lecture.cached_pages.length > 0 ? (
-                      <View style={styles.cachedChipsWrap}>
-                        {lecture.cached_pages.map((cp, idx) => (
-                          <Pressable
-                            key={`${lecture.id}-${cp.page_number}-${cp.board_mode}-${String(cp.use_deep_model)}-${idx}`}
-                            style={styles.cachedChip}
-                            onPress={() =>
-                              void handleSelectCachedPage(lecture, cp)
-                            }
-                          >
-                            <Text style={styles.cachedChipText}>
-                              P.{cp.page_number} •{" "}
-                              {BOARD_MODE_SHORT_LABELS[cp.board_mode]}
-                              {cp.use_deep_model ? " • Deep" : ""} ⚡
-                            </Text>
-                          </Pressable>
-                        ))}
-                      </View>
-                    ) : (
-                      <Text style={styles.noCachedPagesText}>
-                        Indexed for RAG — no explained pages cached yet.
-                      </Text>
-                    )}
-                  </View>
-                ))}
-              </ScrollView>
-            )}
-          </View>
-        </View>
-      </Modal>
+      {/* ================================================================= */}
+      {/* LAYER 6: Stage 21 BYOK Gemini Key & Lawh Pro Redemption Modal     */}
+      {/* ================================================================= */}
+      <ByokProModal
+        visible={byokProModalVisible}
+        isAuthenticated={Boolean(authSession)}
+        isAdmin={isAdmin}
+        userEmail={authSession?.user?.email ?? null}
+        userPlan={userPlan}
+        proExpiresAt={proExpiresAt}
+        remainingCredits={remainingCredits}
+        maxCredits={maxCredits}
+        byokApiKey={byokApiKey}
+        byokEnabled={byokEnabled}
+        onClose={() => setByokProModalVisible(false)}
+        onSignInPress={() => {
+          setByokProModalVisible(false);
+          handleOpenAuthModal(null, true);
+        }}
+        onSaveByokKey={handleSaveByokKey}
+        onToggleByokEnabled={handleToggleByokEnabled}
+        onClearByokKey={handleClearByokKey}
+        onRedeemCode={handleRedeemCode}
+      />
     </View>
   );
 }
@@ -2267,6 +3486,18 @@ const styles = StyleSheet.create({
     backgroundColor: "#FFFBEB",
     borderColor: "#FDE68A",
   },
+  creditsBadgePillAdmin: {
+    backgroundColor: "#312E81",
+    borderColor: "#F59E0B",
+  },
+  creditsBadgePillByok: {
+    backgroundColor: "#ECFDF5",
+    borderColor: "#6EE7B7",
+  },
+  creditsBadgePillPro: {
+    backgroundColor: "#EFF6FF",
+    borderColor: "#F59E0B",
+  },
   creditsBadgeText: {
     fontSize: 12,
     fontWeight: "800",
@@ -2275,6 +3506,15 @@ const styles = StyleSheet.create({
   },
   creditsBadgeTextGuest: {
     color: "#B45309",
+  },
+  creditsBadgeTextAdmin: {
+    color: "#FEF3C7",
+  },
+  creditsBadgeTextByok: {
+    color: "#047857",
+  },
+  creditsBadgeTextPro: {
+    color: "#1D4ED8",
   },
   accountPopoverBox: {
     flexDirection: "row",
@@ -2296,6 +3536,44 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "600",
     color: "#2563EB",
+    includeFontPadding: false,
+  },
+  accountCreditsSubAdmin: {
+    color: "#4338CA",
+    fontWeight: "800",
+  },
+  accountCreditsSubPro: {
+    color: "#B45309",
+    fontWeight: "800",
+  },
+  accountCreditsSubByok: {
+    color: "#047857",
+    fontWeight: "700",
+  },
+  byokOptionsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    borderRadius: 11,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  byokOptionsLabel: {
+    flex: 1,
+    fontSize: 12.5,
+    fontWeight: "700",
+    color: "#1E293B",
+    includeFontPadding: false,
+  },
+  byokOptionsChevron: {
+    fontSize: 18,
+    fontWeight: "700",
+    color: "#64748B",
+    marginTop: -1,
     includeFontPadding: false,
   },
   signInPillBtn: {
@@ -2863,6 +4141,24 @@ const styles = StyleSheet.create({
     marginTop: -1,
     includeFontPadding: false,
   },
+  dockCameraBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: "#F1F5F9",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  dockCameraBtnActive: {
+    backgroundColor: "#EFF6FF",
+    borderColor: "#93C5FD",
+  },
+  dockCameraBtnText: {
+    fontSize: 15,
+    includeFontPadding: false,
+  },
   dockSendBtn: {
     width: 36,
     height: 36,
@@ -2891,140 +4187,87 @@ const styles = StyleSheet.create({
     opacity: 0.38,
   },
 
-  // Recent Lectures Modal Drawer
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: "rgba(15, 23, 42, 0.45)",
-    justifyContent: "flex-end",
-  },
-  modalSheet: {
-    maxHeight: "78%",
-    backgroundColor: "#FFFFFF",
-    borderTopLeftRadius: 18,
-    borderTopRightRadius: 18,
-    paddingHorizontal: 16,
-    paddingTop: 14,
-    paddingBottom: 24,
-    gap: 12,
-  },
-  modalHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    borderBottomWidth: 1,
-    borderBottomColor: "#E2E8F0",
-    paddingBottom: 10,
-  },
-  modalTitle: {
-    fontSize: 16,
-    fontWeight: "700",
-    color: "#0F172A",
-  },
-  modalHeaderActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  modalActionBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: "#EFF6FF",
-    borderWidth: 1,
-    borderColor: "#BFDBFE",
-  },
-  modalActionText: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: "#1D4ED8",
-  },
-  modalCloseBtn: {
-    backgroundColor: "#F1F5F9",
-    borderColor: "#CBD5E1",
-  },
-  modalCloseText: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: "#334155",
-  },
-  modalCenter: {
-    alignItems: "center",
-    justifyContent: "center",
-    paddingVertical: 28,
-    paddingHorizontal: 16,
-    gap: 8,
-  },
-  modalHint: {
-    fontSize: 13,
-    color: "#64748B",
-    textAlign: "center",
-    lineHeight: 20,
-  },
-  modalErrorBanner: {
-    backgroundColor: "#FEF2F2",
-    borderWidth: 1,
-    borderColor: "#FECACA",
-    borderRadius: 8,
-    padding: 8,
-  },
-  modalErrorText: {
-    color: "#B91C1C",
-    fontSize: 12,
-    fontWeight: "500",
-  },
-  modalList: {
-    maxHeight: 440,
-  },
-  modalListContent: {
-    gap: 10,
-    paddingBottom: 8,
-  },
-  lectureCard: {
-    backgroundColor: "#F8FAFC",
+  // Stage 20 Vision OCR: Camera/Library Chooser Popover & Staged Photo Chip
+  imageSourcePopover: {
+    alignSelf: "flex-end",
+    backgroundColor: "rgba(255, 255, 255, 0.98)",
     borderWidth: 1,
     borderColor: "#E2E8F0",
-    borderRadius: 12,
-    padding: 12,
-    gap: 8,
+    borderRadius: 16,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    shadowColor: "#0F172A",
+    shadowOpacity: 0.14,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 8,
   },
-  lectureCardHeader: {
+  imageSourceBtn: {
     flexDirection: "row",
-    alignItems: "flex-start",
-    justifyContent: "space-between",
+    alignItems: "center",
     gap: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 8,
   },
-  lectureTitle: {
-    flex: 1,
-    fontSize: 14,
+  imageSourceBtnIcon: {
+    fontSize: 15,
+    includeFontPadding: false,
+  },
+  imageSourceBtnText: {
+    fontSize: 13,
     fontWeight: "700",
     color: "#0F172A",
+    includeFontPadding: false,
   },
-  lectureMeta: {
-    fontSize: 11.5,
-    fontWeight: "600",
-    color: "#64748B",
+  imageSourceDivider: {
+    height: 1,
+    backgroundColor: "#E2E8F0",
+    marginHorizontal: 4,
   },
-  cachedChipsWrap: {
+  imagePreviewChip: {
+    width: "100%",
     flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  cachedChip: {
-    backgroundColor: "#FEF3C7",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: "rgba(255, 255, 255, 0.96)",
     borderWidth: 1,
-    borderColor: "#FCD34D",
-    borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+    borderColor: "#BFDBFE",
+    borderRadius: 16,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    shadowColor: "#0F172A",
+    shadowOpacity: 0.08,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 3,
   },
-  cachedChipText: {
-    fontSize: 12,
+  imagePreviewThumb: {
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: "#E2E8F0",
+  },
+  imagePreviewLabel: {
+    flex: 1,
+    fontSize: 12.5,
     fontWeight: "700",
-    color: "#92400E",
+    color: "#1E3A8A",
+    textAlign: "right",
+    includeFontPadding: false,
   },
-  noCachedPagesText: {
-    fontSize: 12,
-    color: "#64748B",
-    fontStyle: "italic",
+  imagePreviewClearBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: "#EFF6FF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  imagePreviewClearText: {
+    fontSize: 16,
+    fontWeight: "800",
+    color: "#2563EB",
+    marginTop: -1,
+    includeFontPadding: false,
   },
 });

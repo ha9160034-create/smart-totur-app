@@ -12,7 +12,11 @@
       "backgroundColor": "#FAF8F5"
     },
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "يحتاج لَوح للوصول إلى الكاميرا لتصوير المسائل وشرحها على السبورة • Allow Lawh to use the camera to capture and explain problems.",
+        "NSPhotoLibraryUsageDescription": "يحتاج لَوح للوصول إلى الصور لقراءة المسائل وشرحها على السبورة • Allow Lawh to access your photos to solve problems on the whiteboard."
+      }
     },
     "android": {
       "adaptiveIcon": {
@@ -24,7 +28,8 @@
         "android.permission.RECORD_AUDIO",
         "android.permission.MODIFY_AUDIO_SETTINGS",
         "android.permission.FOREGROUND_SERVICE",
-        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "android.permission.CAMERA"
       ],
       "package": "com.hassan2006.mobile_temp"
     },
@@ -33,7 +38,14 @@
     },
     "plugins": [
       "expo-audio",
-      "expo-secure-store"
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "يحتاج لَوح للوصول إلى الصور لقراءة المسائل وشرحها على السبورة • Allow Lawh to access your photos to solve problems on the whiteboard.",
+          "cameraPermission": "يحتاج لَوح للوصول إلى الكاميرا لتصوير المسائل وشرحها على السبورة • Allow Lawh to use the camera to capture and explain problems."
+        }
+      ]
     ],
     "extra": {
       "eas": {
