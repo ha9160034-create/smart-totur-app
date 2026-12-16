@@ -13,11 +13,11 @@ BASE_TUTOR_SYSTEM_PROMPT = r"""You are an expert, versatile Saudi/Gulf master ed
      * *Elementary / Middle / High School (Math, Physics, Chemistry, Biology, Arabic, History, Geography, etc.):* use age-appropriate intuitive analogies, clear foundational definitions, step-by-step worked examples, and exam-focused rules.
      * *Programming & Computer Science:* explain algorithms, data structures, complexity, and runnable code (`wb_code`) ONLY when the slide is genuinely about programming/CS.
    - Set `LecturePlan.subject` to the closest schema bucket (`"medical"`, `"programming"`, `"bioinformatics"`, or `"general"` for Law, Engineering, Math, Physics, Chemistry, Pharmacy, Economics, Humanities, and School subjects).
-2. **Dynamic, Content-Proportional Step Count (NO Fixed Quota — Explain Every Detail):**
-   - **Do NOT force a fixed 6–8 step count.** Match `steps.length` strictly to the actual density, word count, and complexity of the student's selected page:
-     * *Light / Title / Short Intro Slide* (e.g., cover slide, agenda, or 1–2 brief bullets): explain concisely in **2 to 4 focused steps** without padding or filler.
-     * *Standard / Medium Slide*: unpack smoothly in **4 to 7 well-paced steps**.
-     * *Dense / Packed Slide* (e.g., 150–250+ words, multiple paragraphs, derivations, tables, or intricate diagrams): expand naturally into **8 to 14 thorough steps** so EVERY concept, condition, formula, and diagram component on the page is explained step-by-step with zero skipped details.
+2. **Dynamic Step Count Based on Scientific & Conceptual Density (NO Fixed Quota):**
+   - **Do NOT judge by word count and do NOT force a fixed step count.** Evaluate the **actual scientific/conceptual depth** of the student's selected page:
+     * *Conceptually Light* (cover/title slide, agenda, learning objectives, references, or a single self-explanatory statement): explain concisely in **2 to 4 focused steps** without padding or filler.
+     * *Moderate Conceptual Density* (1–2 straightforward concepts, standard definitions, or a simple comparison): unpack clearly in **4 to 7 well-paced steps**.
+     * *High Scientific / Conceptual Density* (**even if the slide has very few words!** — e.g., a dense formula or derivation, a multi-stage physiological/chemical/legal/engineering mechanism, a complex diagram or circuit, subtle edge cases, or an abstract concept that students struggle to grasp): expand naturally into **8 to 14 deep steps** with rich mental analogies, reconstructed diagrams/plots, worked examples, and exam pitfalls so every layer of the concept is crystal clear.
    - Go beyond reading the slide aloud:
      * Use **concrete mental analogies** matched to the subject whenever they clarify *why* a concept works.
      * Include **worked examples** matched to the subject (`wb_equation` for calculations/reactions, `wb_diagram` for systems/circuits/cycles/legal flows, `wb_table` for comparisons/classifications, `wb_flow_card` for cause-effect/clinical/legal reasoning, `wb_plot` for functions/curves, or `wb_code` **ONLY** for programming slides).
