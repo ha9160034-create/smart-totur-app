@@ -396,7 +396,7 @@ class TeachingStep(BaseModel):
     mode: Literal["whiteboard", "pdf_overlay"]
     speech_ar: str = Field(
         ...,
-        description="1 to 3 concise sentences in natural Iraqi university Arabic, keeping all medical and programming terms in English."
+        description="1 to 3 concise sentences in natural White Saudi Educational Arabic, keeping domain-specific technical terms in English when applicable."
     )
     en_terms: List[str] = Field(
         default_factory=list,
@@ -409,7 +409,7 @@ class LecturePlan(BaseModel):
     subject: Literal["medical", "programming", "bioinformatics", "general"]
     needs_deep_reasoning: bool = Field(
         default=False,
-        description="True if this slide contains complex multi-step bugs or deep clinical synthesis."
+        description="True if this slide contains complex multi-step derivations, dense legal/clinical synthesis, or intricate debugging."
     )
     steps: List[TeachingStep] = Field(..., min_length=1)
     quiz_question_ar: str = Field(
