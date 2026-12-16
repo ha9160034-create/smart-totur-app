@@ -712,5 +712,52 @@ class GenerateQuizResponse(BaseModel):
     byok_active: bool = False
 
 
+# ---------------------------------------------------------------------------
+# Stage 24: Export & Share Whiteboard Study Sheet Schemas
+# ---------------------------------------------------------------------------
+MAX_EXPORT_PAYLOAD_BYTES = 1_000_000  # 1 MB UTF-8 serialized cap
+
+
+class ExportWhiteboardRequest(BaseModel):
+    """Request payload for POST /api/export-pdf."""
+    title: str = Field(..., min_length=1, max_length=200)
+    steps: List[TeachingStep] = Field(..., min_length=1, max_length=60)
+    include_narrations: bool = True
+
+    @model_validator(mode="after")
+    def validate_export_payload(self) -> "ExportWhiteboardRequest":
+        cleaned_title = self.title.strip()
+        if not cleaned_title:
+            raise ValueError("Export title cannot be blank.")
+        self.title = cleaned_title
+
+        serialized_payload = {
+            "title": self.title,
+            "steps": [step.model_dump(mode="json") for step in self.steps],
+        }
+        total_bytes = len(
+            json.dumps(
+                serialized_payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        if total_bytes > MAX_EXPORT_PAYLOAD_BYTES:
+            raise ValueError(
+                f"Export payload size ({total_bytes} bytes) exceeds maximum allowed limit "
+                f"of {MAX_EXPORT_PAYLOAD_BYTES} bytes (1 MB)."
+            )
+        return self
+
+
+class ExportWhiteboardResponse(BaseModel):
+    """Response payload returned by POST /api/export-pdf."""
+    filename: str
+    pdf_base64: str
+    download_path: str
+    page_count: int
+
+
+
 
 

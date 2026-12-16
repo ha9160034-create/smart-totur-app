@@ -1,12 +1,16 @@
 import asyncio
 import base64
 from collections import OrderedDict, deque
+from datetime import datetime, timezone
 import hashlib
 import hmac
+import html
+import io
 import logging
 import math
 import os
 import re
+import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -20,7 +24,7 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
@@ -41,6 +45,8 @@ from schema import (
     BoundingBox,
     ExplainCloudLectureRequest,
     ExplainSlideResponse,
+    ExportWhiteboardRequest,
+    ExportWhiteboardResponse,
     FreeAskRequest,
     GenerateQuizRequest,
     GenerateQuizResponse,
@@ -50,6 +56,7 @@ from schema import (
     RedeemCodeResponse,
     SaveBoardSessionRequest,
     StudentAnnotationFocus,
+    TeachingStep,
     VisualAction,
 )
 
@@ -120,6 +127,12 @@ else:
     }
 BYOK_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("BYOK_RATE_LIMIT_PER_MIN", "20")))
 REDEEM_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("REDEEM_RATE_LIMIT_PER_MIN", "5")))
+
+# Stage 24: Export & Share Whiteboard Study Sheet Guardrails
+MAX_EXPORT_PDF_BYTES: int = 8 * 1024 * 1024  # 8 MB per-entry cap
+EXPORT_PDF_RATE_LIMIT_PER_MIN: int = max(1, int(os.getenv("EXPORT_PDF_RATE_LIMIT_PER_MIN", "10")))
+EXPORT_PDF_MAX_DOWNLOADS: int = 5
+_EXPORT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{24,64}$")
 
 # Bilingual TTS Configuration:
 # Primary (optional): Google Cloud TTS Chirp 3 HD — disabled by default unless GOOGLE_TTS_API_KEY is explicitly set separately from GEMINI_API_KEY
@@ -200,12 +213,17 @@ app = FastAPI(
 async def verify_app_api_key(request: Request, call_next):
     """
     Require matching X-App-Key header on /api/* endpoints when APP_API_KEY is set.
-    Leaves /health, /docs, and CORS preflight OPTIONS open; passes freely when APP_API_KEY is unset.
+    Leaves /health, /docs, CORS preflight OPTIONS, and signed GET /api/export-pdf/{token}
+    downloads open; passes freely when APP_API_KEY is unset.
     """
     if (
         APP_API_KEY
         and request.method != "OPTIONS"
         and request.url.path.startswith("/api/")
+        and not (
+            request.method == "GET"
+            and request.url.path.startswith("/api/export-pdf/")
+        )
     ):
         provided = request.headers.get("X-App-Key", "").strip()
         if not provided or not hmac.compare_digest(provided, APP_API_KEY):
@@ -864,6 +882,13 @@ _redeem_rate_limiter = _BoundedRateLimiter(
     window_sec=60.0,
     max_keys=4096,
 )
+_export_pdf_rate_limiter = _BoundedRateLimiter(
+    max_requests=EXPORT_PDF_RATE_LIMIT_PER_MIN,
+    window_sec=60.0,
+    max_keys=4096,
+)
+_export_pdf_cache = db._BoundedTTLCache(max_size=128, ttl_seconds=600.0)
+_export_pdf_lock = asyncio.Lock()
 
 
 def _enforce_rate_limit(limiter: _BoundedRateLimiter, key: str, detail: str) -> None:
@@ -4311,4 +4336,807 @@ async def generate_quiz(
         plan=auth.plan,
         is_admin=auth.is_admin,
         byok_active=auth.byok_active,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 24: Export & Share Whiteboard Study Sheet (In-Memory A4 PDF Renderer)
+# ---------------------------------------------------------------------------
+_ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+_SAFE_FILENAME_SLUG_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def _build_safe_pdf_filename(title: str) -> str:
+    """
+    Build an ASCII-safe .pdf filename strictly matching [A-Za-z0-9._-]+ (max 64 chars)
+    to prevent CRLF/quote/header injection in Content-Disposition.
+    """
+    prefix = "Lawh_Study_Sheet"
+    suffix = ".pdf"
+    raw = str(title or "")
+    slug = _SAFE_FILENAME_SLUG_RE.sub("_", raw).strip("_")
+    max_slug_len = 64 - len(prefix) - 1 - len(suffix)
+    if slug:
+        slug = slug[:max_slug_len].strip("_")
+    if slug:
+        return f"{prefix}_{slug}{suffix}"
+    return f"{prefix}{suffix}"
+
+
+def _pdf_text_dir(text: str) -> str:
+    """Return 'rtl' when text contains Arabic script, otherwise 'ltr'."""
+    return "rtl" if _ARABIC_SCRIPT_RE.search(text or "") else "ltr"
+
+
+def _pdf_escape_text(raw: Optional[str], sanitize_math: bool = True) -> str:
+    """Sanitize optional math symbols and strictly HTML-escape dynamic text."""
+    text = str(raw or "")
+    if sanitize_math and text:
+        text = _sanitize_math_text(text) or text
+    return html.escape(text, quote=True)
+
+
+def _pdf_escape_multiline(raw: Optional[str], sanitize_math: bool = True) -> str:
+    """HTML-escape text and convert explicit newlines into <br/> tags."""
+    return _pdf_escape_text(raw, sanitize_math=sanitize_math).replace("\n", "<br/>")
+
+
+def _format_plot_curve_summary(expr_type: str, params: list[float], label: Optional[str]) -> str:
+    """Build a concise mathematical summary string for a PlotCurve."""
+    def _fmt_num(v: float) -> str:
+        return f"{v:.3g}"
+
+    formula = ""
+    if expr_type == "linear" and len(params) >= 2:
+        formula = f"y = {_fmt_num(params[0])}x + {_fmt_num(params[1])}"
+    elif expr_type == "quadratic" and len(params) >= 3:
+        formula = f"y = {_fmt_num(params[0])}x² + {_fmt_num(params[1])}x + {_fmt_num(params[2])}"
+    elif expr_type == "exponential" and len(params) >= 3:
+        formula = f"y = {_fmt_num(params[0])} · e^({_fmt_num(params[1])}x) + {_fmt_num(params[2])}"
+    elif expr_type == "sine" and len(params) >= 4:
+        formula = (
+            f"y = {_fmt_num(params[0])} · sin({_fmt_num(params[1])}x + "
+            f"{_fmt_num(params[2])}) + {_fmt_num(params[3])}"
+        )
+    elif expr_type == "points" and len(params) >= 2:
+        pts = [
+            f"({_fmt_num(params[i])}, {_fmt_num(params[i + 1])})"
+            for i in range(0, len(params) - 1, 2)
+        ][:8]
+        formula = "Points: " + ", ".join(pts)
+        if len(params) // 2 > 8:
+            formula += " …"
+    else:
+        formula = f"{expr_type}({', '.join(_fmt_num(p) for p in params[:6])})"
+
+    clean_label = (_sanitize_math_text(label) or "").strip() if label else ""
+    if clean_label:
+        return f"{clean_label} — {formula}"
+    return f"{expr_type}: {formula}"
+
+
+def _render_action_to_html(action: VisualAction) -> str:
+    """Render a single whiteboard VisualAction to safe, HTML-escaped markup."""
+    atype = action.type
+    if atype in ("clear_board", "pdf_highlight", "pdf_circle"):
+        return ""
+
+    if atype == "wb_heading":
+        raw = (_sanitize_math_text(action.text) or "").strip()
+        if not raw:
+            return ""
+        direction = _pdf_text_dir(raw)
+        cls = "wb-heading wb-heading-hl" if action.highlight else "wb-heading"
+        return f'<div class="{cls}" dir="{direction}">{_pdf_escape_multiline(raw, sanitize_math=False)}</div>'
+
+    if atype == "wb_text":
+        raw = (_sanitize_math_text(action.text) or "").strip()
+        if not raw:
+            return ""
+        direction = _pdf_text_dir(raw)
+        cls = "wb-text wb-highlight" if action.highlight else "wb-text"
+        return f'<div class="{cls}" dir="{direction}">{_pdf_escape_multiline(raw, sanitize_math=False)}</div>'
+
+    if atype == "wb_bullet":
+        raw = (_sanitize_math_text(action.text) or "").strip()
+        if not raw:
+            return ""
+        direction = _pdf_text_dir(raw)
+        return (
+            f'<div class="wb-bullet" dir="{direction}">'
+            f'<span class="bullet-dot">•</span> {_pdf_escape_multiline(raw, sanitize_math=False)}'
+            f"</div>"
+        )
+
+    if atype == "wb_equation":
+        raw = (_sanitize_math_text(action.text) or "").strip()
+        if not raw:
+            return ""
+        cls = "wb-equation wb-equation-hl" if action.highlight else "wb-equation"
+        return f'<div class="{cls}" dir="ltr">{_pdf_escape_multiline(raw, sanitize_math=False)}</div>'
+
+    if atype == "wb_highlight":
+        raw = (_sanitize_math_text(action.text) or "").strip()
+        if not raw:
+            return ""
+        direction = _pdf_text_dir(raw)
+        return f'<div class="wb-highlight" dir="{direction}">{_pdf_escape_multiline(raw, sanitize_math=False)}</div>'
+
+    if atype == "wb_note":
+        raw = (_sanitize_math_text(action.text) or "").strip()
+        if not raw:
+            return ""
+        direction = _pdf_text_dir(raw)
+        return (
+            f'<div class="wb-note" dir="{direction}">'
+            f'<div class="wb-note-label">ملاحظة • Note</div>'
+            f'<div>{_pdf_escape_multiline(raw, sanitize_math=False)}</div>'
+            f"</div>"
+        )
+
+    if atype == "wb_flow_card":
+        raw = (_sanitize_math_text(action.text) or "").strip()
+        if not raw:
+            return ""
+        direction = _pdf_text_dir(raw)
+        meta_parts: list[str] = []
+        if action.icon:
+            meta_parts.append(str(action.icon).upper())
+        if action.connect_from_slot:
+            meta_parts.append(f"← {action.connect_from_slot}")
+        meta_html = (
+            f'<div class="wb-card-meta" dir="ltr">{_pdf_escape_text(" • ".join(meta_parts), sanitize_math=False)}</div>'
+            if meta_parts
+            else ""
+        )
+        return (
+            f'<div class="wb-flow-card" dir="{direction}">'
+            f"{meta_html}"
+            f'<div>{_pdf_escape_multiline(raw, sanitize_math=False)}</div>'
+            f"</div>"
+        )
+
+    if atype == "wb_code":
+        raw_code = (action.code or action.text or "").strip()
+        if not raw_code:
+            return ""
+        lang = str(action.code_lang or "code").upper()
+        hl_lines = set(action.highlight_lines or [])
+        if hl_lines:
+            rendered_lines: list[str] = []
+            for idx, line in enumerate(raw_code.splitlines(), start=1):
+                esc_line = html.escape(line, quote=True)
+                if idx in hl_lines:
+                    rendered_lines.append(f'<span class="code-hl">▸ {esc_line}</span>')
+                else:
+                    rendered_lines.append(f"  {esc_line}")
+            code_body = "\n".join(rendered_lines)
+        else:
+            code_body = html.escape(raw_code, quote=True)
+        return (
+            f'<div class="wb-code-wrap" dir="ltr">'
+            f'<div class="wb-code-lang">{html.escape(lang, quote=True)}</div>'
+            f'<pre class="wb-code" dir="ltr">{code_body}</pre>'
+            f"</div>"
+        )
+
+    if atype == "wb_table":
+        headers = action.headers or []
+        rows = action.rows or []
+        if not headers or not rows:
+            return ""
+        th_cells = "".join(
+            f'<th dir="{_pdf_text_dir(h)}">{_pdf_escape_text(h)}</th>'
+            for h in headers
+        )
+        tr_rows: list[str] = []
+        for r_idx, row in enumerate(rows):
+            row_cls = ' class="alt-row"' if r_idx % 2 == 1 else ""
+            td_cells = "".join(
+                f'<td dir="{_pdf_text_dir(cell)}">{_pdf_escape_multiline(cell)}</td>'
+                for cell in row
+            )
+            tr_rows.append(f"<tr{row_cls}>{td_cells}</tr>")
+        return (
+            f'<table class="wb-table" dir="ltr">'
+            f"<thead><tr>{th_cells}</tr></thead>"
+            f"<tbody>{''.join(tr_rows)}</tbody>"
+            f"</table>"
+        )
+
+    if atype == "wb_diagram":
+        nodes = action.nodes or []
+        edges = action.edges or []
+        if not nodes:
+            return ""
+        title_raw = (_sanitize_math_text(action.diagram_title) or "").strip()
+        title_html = (
+            f'<div class="wb-box-title" dir="{_pdf_text_dir(title_raw)}">'
+            f"{_pdf_escape_text(title_raw, sanitize_math=False)}</div>"
+            if title_raw
+            else '<div class="wb-box-title" dir="ltr">Diagram</div>'
+        )
+        label_by_id: dict[str, str] = {}
+        node_items: list[str] = []
+        for node in nodes:
+            n_label = (_sanitize_math_text(node.label) or node.label).strip()
+            label_by_id[node.id] = n_label
+            sub_raw = (_sanitize_math_text(node.sublabel) or "").strip() if node.sublabel else ""
+            badges: list[str] = []
+            if node.kind and node.kind != "box":
+                badges.append(node.kind)
+            if node.stencil:
+                badges.append(node.stencil)
+            badge_str = f" [{', '.join(badges)}]" if badges else ""
+            sub_html = (
+                f' — <span class="muted">{_pdf_escape_text(sub_raw, sanitize_math=False)}</span>'
+                if sub_raw
+                else ""
+            )
+            node_dir = _pdf_text_dir(n_label + " " + sub_raw)
+            node_items.append(
+                f'<div class="wb-struct-item" dir="{node_dir}">'
+                f'<b>{_pdf_escape_text(n_label, sanitize_math=False)}</b>'
+                f'<span class="tag">{_pdf_escape_text(badge_str, sanitize_math=False)}</span>'
+                f"{sub_html}</div>"
+            )
+
+        edge_items: list[str] = []
+        for edge in edges:
+            src = label_by_id.get(edge.from_id, edge.from_id)
+            dst = label_by_id.get(edge.to_id, edge.to_id)
+            arrow = "⇢" if edge.dashed else "→"
+            elabel = (_sanitize_math_text(edge.label) or "").strip() if edge.label else ""
+            elabel_html = (
+                f' <span class="muted">({_pdf_escape_text(elabel, sanitize_math=False)})</span>'
+                if elabel
+                else ""
+            )
+            edge_items.append(
+                f'<div class="wb-struct-item" dir="ltr">'
+                f"{_pdf_escape_text(src, sanitize_math=False)} "
+                f"<b>{arrow}</b> "
+                f"{_pdf_escape_text(dst, sanitize_math=False)}{elabel_html}</div>"
+            )
+
+        edges_block = (
+            f'<div class="wb-sub-section"><div class="wb-sub-label" dir="ltr">Connections</div>'
+            f"{''.join(edge_items)}</div>"
+            if edge_items
+            else ""
+        )
+        return (
+            f'<div class="wb-struct-box">'
+            f"{title_html}"
+            f'<div class="wb-sub-label" dir="ltr">Nodes</div>'
+            f"{''.join(node_items)}"
+            f"{edges_block}"
+            f"</div>"
+        )
+
+    if atype == "wb_plot":
+        curves = action.curves or []
+        markers = action.markers or []
+        title_raw = (_sanitize_math_text(action.diagram_title or action.text) or "").strip()
+        title_html = (
+            f'<div class="wb-box-title" dir="{_pdf_text_dir(title_raw)}">'
+            f"{_pdf_escape_text(title_raw, sanitize_math=False)}</div>"
+            if title_raw
+            else '<div class="wb-box-title" dir="ltr">Mathematical Plot</div>'
+        )
+        x_lbl = (_sanitize_math_text(action.x_label) or "x").strip()
+        y_lbl = (_sanitize_math_text(action.y_label) or "y").strip()
+        x_rng = action.x_range if (action.x_range and len(action.x_range) >= 2) else [-5.0, 5.0]
+        y_rng = action.y_range if (action.y_range and len(action.y_range) >= 2) else [-5.0, 5.0]
+        axes_line = (
+            f"X: {x_lbl} [{x_rng[0]:g}, {x_rng[1]:g}]   |   "
+            f"Y: {y_lbl} [{y_rng[0]:g}, {y_rng[1]:g}]"
+        )
+
+        curve_items = [
+            f'<div class="wb-struct-item" dir="ltr">• '
+            f"{_pdf_escape_text(_format_plot_curve_summary(c.expr_type, c.params, c.label), sanitize_math=False)}"
+            f"</div>"
+            for c in curves
+        ]
+        marker_items: list[str] = []
+        for mk in markers:
+            mk_lbl = (_sanitize_math_text(mk.label) or "").strip() if mk.label else ""
+            coord = f"({mk.x:g}, {mk.y:g})"
+            desc = f"{mk_lbl} {coord}".strip() if mk_lbl else coord
+            marker_items.append(
+                f'<div class="wb-struct-item" dir="ltr">◆ {_pdf_escape_text(desc, sanitize_math=False)}</div>'
+            )
+
+        markers_block = (
+            f'<div class="wb-sub-section"><div class="wb-sub-label" dir="ltr">Key Points</div>'
+            f"{''.join(marker_items)}</div>"
+            if marker_items
+            else ""
+        )
+        return (
+            f'<div class="wb-struct-box">'
+            f"{title_html}"
+            f'<div class="wb-plot-axes" dir="ltr">{_pdf_escape_text(axes_line, sanitize_math=False)}</div>'
+            f'<div class="wb-sub-label" dir="ltr">Curves</div>'
+            f"{''.join(curve_items)}"
+            f"{markers_block}"
+            f"</div>"
+        )
+
+    return ""
+
+
+_STUDY_SHEET_CSS = """
+body {
+    font-family: sans-serif;
+    font-size: 10.5pt;
+    line-height: 1.55;
+    color: #1E293B;
+    margin: 0;
+    padding: 0;
+}
+.sheet-header {
+    border-bottom: 2px solid #2563EB;
+    padding-bottom: 10px;
+    margin-bottom: 14px;
+}
+.brand-bar {
+    color: #2563EB;
+    font-size: 10pt;
+    font-weight: bold;
+    margin-bottom: 4px;
+}
+.topic-title {
+    color: #0F172A;
+    font-size: 16pt;
+    font-weight: bold;
+    margin: 2px 0 6px 0;
+}
+.meta-row {
+    color: #64748B;
+    font-size: 8.5pt;
+}
+.step-section {
+    margin-bottom: 14px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid #E2E8F0;
+}
+.step-badge {
+    display: inline-block;
+    background-color: #EFF6FF;
+    color: #1D4ED8;
+    border: 1px solid #BFDBFE;
+    font-size: 8.5pt;
+    font-weight: bold;
+    padding: 2px 8px;
+    margin-bottom: 6px;
+}
+.wb-heading {
+    color: #1D4ED8;
+    font-size: 13pt;
+    font-weight: bold;
+    border-bottom: 1.5px solid #93C5FD;
+    padding-bottom: 3px;
+    margin: 8px 0 6px 0;
+}
+.wb-heading-hl {
+    background-color: #FEF3C7;
+    padding: 3px 6px;
+}
+.wb-text {
+    margin: 5px 0;
+    color: #1E293B;
+}
+.wb-bullet {
+    margin: 4px 0;
+    padding-left: 6px;
+    padding-right: 6px;
+    color: #1E293B;
+}
+.bullet-dot {
+    color: #2563EB;
+    font-weight: bold;
+}
+.wb-equation {
+    text-align: center;
+    font-size: 12pt;
+    font-weight: bold;
+    color: #0F172A;
+    background-color: #F1F5F9;
+    border: 1px solid #CBD5E1;
+    padding: 8px 10px;
+    margin: 8px 0;
+}
+.wb-equation-hl {
+    background-color: #FEF3C7;
+    border: 1.5px solid #F59E0B;
+}
+.wb-highlight {
+    background-color: #FEF3C7;
+    border-left: 3.5px solid #F59E0B;
+    border-right: 3.5px solid #F59E0B;
+    padding: 7px 10px;
+    margin: 7px 0;
+    font-weight: bold;
+    color: #78350F;
+}
+.wb-note {
+    background-color: #FFFBEB;
+    border: 1px solid #FDE68A;
+    padding: 8px 10px;
+    margin: 7px 0;
+    color: #78350F;
+}
+.wb-note-label {
+    font-size: 8.5pt;
+    font-weight: bold;
+    color: #B45309;
+    margin-bottom: 3px;
+}
+.wb-flow-card {
+    background-color: #EFF6FF;
+    border: 1.2px solid #93C5FD;
+    padding: 8px 10px;
+    margin: 7px 0;
+    color: #1E3A8A;
+}
+.wb-card-meta {
+    font-size: 8pt;
+    font-weight: bold;
+    color: #2563EB;
+    margin-bottom: 3px;
+}
+.wb-code-wrap {
+    margin: 8px 0;
+    background-color: #0F172A;
+    border: 1px solid #1E293B;
+}
+.wb-code-lang {
+    background-color: #1E293B;
+    color: #93C5FD;
+    font-size: 8pt;
+    font-weight: bold;
+    padding: 3px 8px;
+}
+.wb-code {
+    font-family: monospace;
+    font-size: 9pt;
+    line-height: 1.45;
+    color: #F8FAFC;
+    background-color: #0F172A;
+    padding: 8px 10px;
+    margin: 0;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+}
+.code-hl {
+    color: #FDE68A;
+    font-weight: bold;
+}
+.wb-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 8px 0;
+    font-size: 9.5pt;
+}
+.wb-table th {
+    background-color: #2563EB;
+    color: #FFFFFF;
+    font-weight: bold;
+    padding: 6px 8px;
+    border: 1px solid #1D4ED8;
+    text-align: left;
+}
+.wb-table td {
+    padding: 6px 8px;
+    border: 1px solid #CBD5E1;
+    background-color: #FFFFFF;
+    color: #1E293B;
+}
+.wb-table tr.alt-row td {
+    background-color: #F8FAFC;
+}
+.wb-struct-box {
+    background-color: #F8FAFC;
+    border: 1px solid #CBD5E1;
+    padding: 8px 10px;
+    margin: 8px 0;
+}
+.wb-box-title {
+    font-size: 11pt;
+    font-weight: bold;
+    color: #1D4ED8;
+    margin-bottom: 4px;
+}
+.wb-plot-axes {
+    font-size: 9pt;
+    color: #334155;
+    background-color: #EFF6FF;
+    padding: 4px 6px;
+    margin-bottom: 6px;
+}
+.wb-sub-section {
+    margin-top: 6px;
+}
+.wb-sub-label {
+    font-size: 8.5pt;
+    font-weight: bold;
+    color: #475569;
+    margin-bottom: 2px;
+}
+.wb-struct-item {
+    font-size: 9.5pt;
+    margin: 2px 0;
+    color: #1E293B;
+}
+.tag {
+    color: #2563EB;
+    font-size: 8.5pt;
+}
+.muted {
+    color: #64748B;
+}
+.narration-box {
+    background-color: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    padding: 6px 9px;
+    margin-top: 7px;
+    font-size: 9.5pt;
+    color: #475569;
+}
+.narration-label {
+    font-size: 8pt;
+    font-weight: bold;
+    color: #2563EB;
+    margin-bottom: 2px;
+}
+"""
+
+
+def _build_whiteboard_pdf_bytes(
+    title: str,
+    steps: list[TeachingStep],
+    include_narrations: bool = True,
+) -> tuple[bytes, int]:
+    """
+    Render a warm-paper A4 Arabic/English Study Sheet PDF completely in memory
+    using PyMuPDF fitz.Story + fitz.DocumentWriter(io.BytesIO()) with zero disk writes.
+    Returns (pdf_bytes, page_count).
+    """
+    clean_title = (_sanitize_math_text(title) or title or "Study Sheet").strip()
+    title_dir = _pdf_text_dir(clean_title)
+    utc_date = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    step_blocks: list[str] = []
+    for idx, step in enumerate(steps, start=1):
+        action_html_parts = [
+            part for action in step.actions if (part := _render_action_to_html(action))
+        ]
+        narration_html = ""
+        if include_narrations:
+            speech_raw = (_sanitize_math_text(step.speech_ar) or "").strip()
+            if speech_raw:
+                speech_dir = _pdf_text_dir(speech_raw)
+                narration_html = (
+                    f'<div class="narration-box" dir="{speech_dir}">'
+                    f'<div class="narration-label">شرح الأستاذ • Tutor Notes</div>'
+                    f'<div>{_pdf_escape_multiline(speech_raw, sanitize_math=False)}</div>'
+                    f"</div>"
+                )
+
+        if not action_html_parts and not narration_html:
+            continue
+
+        step_num = step.step_id if step.step_id >= 1 else idx
+        step_blocks.append(
+            f'<div class="step-section">'
+            f'<div class="step-badge" dir="ltr">Step {step_num}</div>'
+            f"{''.join(action_html_parts)}"
+            f"{narration_html}"
+            f"</div>"
+        )
+
+    if not step_blocks:
+        step_blocks.append(
+            '<div class="wb-text" dir="rtl">لا توجد عناصر سبورة قابلة للتصدير في هذه الجلسة.</div>'
+        )
+
+    # Note: Use bare "لوح" (no fatha diacritic) so Noto Naskh Arabic ligatures map cleanly.
+    full_html = (
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>"
+        '<div class="sheet-header">'
+        '<div class="brand-bar" dir="rtl">لوح | Lawh AI — ملخص السبورة</div>'
+        f'<div class="topic-title" dir="{title_dir}">{_pdf_escape_text(clean_title, sanitize_math=False)}</div>'
+        f'<div class="meta-row" dir="ltr">Generated: {html.escape(utc_date, quote=True)} • {len(steps)} step(s)</div>'
+        "</div>"
+        f"{''.join(step_blocks)}"
+        "</body></html>"
+    )
+
+    # Pass 1: Layout HTML with HarfBuzz Arabic/RTL shaping into an in-memory PDF buffer
+    raw_buf = io.BytesIO()
+    mediabox = fitz.paper_rect("a4")
+    content_rect = fitz.Rect(38, 34, mediabox.width - 38, mediabox.height - 46)
+
+    story = fitz.Story(html=full_html, user_css=_STUDY_SHEET_CSS)
+    writer = fitz.DocumentWriter(raw_buf)
+    more = 1
+    max_pages = 120
+    pages_written = 0
+    try:
+        while more and pages_written < max_pages:
+            dev = writer.begin_page(mediabox)
+            more, _ = story.place(content_rect)
+            story.draw(dev)
+            writer.end_page()
+            pages_written += 1
+    finally:
+        writer.close()
+
+    raw_pdf_bytes = raw_buf.getvalue()
+
+    # Pass 2: Paint warm-paper #FAF8F5 background, 4pt royal-blue top bar, and page footers
+    warm_paper_rgb = (0.980, 0.973, 0.961)
+    royal_blue_rgb = (0.145, 0.388, 0.922)
+    divider_rgb = (0.820, 0.851, 0.898)
+    footer_text_rgb = (0.420, 0.455, 0.502)
+
+    with fitz.open(stream=raw_pdf_bytes, filetype="pdf") as doc:
+        page_count = doc.page_count
+        if page_count == 0:
+            doc.new_page(width=mediabox.width, height=mediabox.height)
+            page_count = 1
+
+        for idx in range(page_count):
+            page = doc.load_page(idx)
+            rect = page.rect
+            page.draw_rect(rect, color=None, fill=warm_paper_rgb, overlay=False)
+            page.draw_rect(
+                fitz.Rect(0, 0, rect.width, 4),
+                color=None,
+                fill=royal_blue_rgb,
+                overlay=True,
+            )
+            sep_y = rect.height - 32
+            page.draw_line(
+                fitz.Point(38, sep_y),
+                fitz.Point(rect.width - 38, sep_y),
+                color=divider_rgb,
+                width=0.6,
+            )
+            footer_y = rect.height - 18
+            page.insert_text(
+                fitz.Point(38, footer_y),
+                "Lawh AI \u2022 Study Sheet",
+                fontsize=8.5,
+                fontname="helv",
+                color=footer_text_rgb,
+            )
+            page_label = f"{idx + 1} / {page_count}"
+            label_w = fitz.get_text_length(page_label, fontname="helv", fontsize=8.5)
+            page.insert_text(
+                fitz.Point(rect.width - 38 - label_w, footer_y),
+                page_label,
+                fontsize=8.5,
+                fontname="helv",
+                color=footer_text_rgb,
+            )
+
+        try:
+            doc.subset_fonts()
+        except Exception:
+            pass
+        final_bytes = doc.tobytes(deflate=True, garbage=3)
+
+    return final_bytes, page_count
+
+
+@app.post(
+    "/api/export-pdf",
+    response_model=ExportWhiteboardResponse,
+    summary="Export active whiteboard steps into a warm-paper A4 Study Sheet PDF (0 credits)",
+)
+async def export_whiteboard_pdf(
+    payload: ExportWhiteboardRequest,
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> ExportWhiteboardResponse:
+    rate_key = (
+        f"user:{auth.user_id}"
+        if (auth.is_authenticated and auth.user_id)
+        else f"ip:{auth.client_ip}"
+    )
+    _enforce_rate_limit(
+        _export_pdf_rate_limiter,
+        rate_key,
+        "Too many PDF export requests. Please wait a minute and try again.",
+    )
+
+    try:
+        pdf_bytes, page_count = await asyncio.to_thread(
+            _build_whiteboard_pdf_bytes,
+            payload.title,
+            payload.steps,
+            payload.include_narrations,
+        )
+    except Exception as exc:
+        logger.exception("Failed to render whiteboard study sheet PDF: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to generate Study Sheet PDF.",
+        ) from exc
+
+    # STRICT REQUIREMENT #1: Enforce 8 MB cap BEFORE caching
+    if len(pdf_bytes) > MAX_EXPORT_PDF_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Exported PDF exceeds maximum size limit of 8 MB.",
+        )
+
+    safe_filename = _build_safe_pdf_filename(payload.title)
+    token = secrets.token_urlsafe(24)
+
+    async with _export_pdf_lock:
+        _export_pdf_cache.set(
+            token,
+            {
+                "pdf_bytes": pdf_bytes,
+                "filename": safe_filename,
+                "downloads_left": EXPORT_PDF_MAX_DOWNLOADS,
+            },
+        )
+
+    logger.info(
+        "Exported whiteboard PDF | caller=%s | pages=%d | bytes=%d | filename=%s",
+        rate_key,
+        page_count,
+        len(pdf_bytes),
+        safe_filename,
+    )
+
+    return ExportWhiteboardResponse(
+        filename=safe_filename,
+        pdf_base64=base64.b64encode(pdf_bytes).decode("ascii"),
+        download_path=f"/api/export-pdf/{token}",
+        page_count=page_count,
+    )
+
+
+@app.get(
+    "/api/export-pdf/{export_token}",
+    summary="Download a generated Study Sheet PDF via short-lived signed export token",
+)
+async def download_exported_pdf(export_token: str) -> Response:
+    if not _EXPORT_TOKEN_RE.fullmatch(export_token):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Exported PDF link is invalid or has expired.",
+        )
+
+    async with _export_pdf_lock:
+        entry = _export_pdf_cache.get(export_token)
+        if not isinstance(entry, dict):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Exported PDF link is invalid or has expired.",
+            )
+
+        pdf_bytes = entry["pdf_bytes"]
+        filename = entry["filename"]
+        remaining = int(entry.get("downloads_left", 1)) - 1
+        if remaining <= 0:
+            _export_pdf_cache.delete(export_token)
+        else:
+            updated_entry = dict(entry)
+            updated_entry["downloads_left"] = remaining
+            _export_pdf_cache.set(export_token, updated_entry)
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )

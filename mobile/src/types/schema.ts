@@ -181,4 +181,17 @@ export interface GenerateQuizResponse {
   byok_active?: boolean;
 }
 
+export interface ExportWhiteboardRequest {
+  title: string;
+  steps: TeachingStep[];
+  include_narrations?: boolean;
+}
+
+export interface ExportWhiteboardResponse {
+  filename: string;
+  pdf_base64: string;
+  download_path: string;
+  page_count: number;
+}
+
 

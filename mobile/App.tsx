@@ -4,9 +4,11 @@ import {
   Image,
   Keyboard,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
+  Share,
   StatusBar,
   StyleSheet,
   Switch,
@@ -64,6 +66,8 @@ import {
 import { extractLocalPdfPageCount } from "./src/utils/pdfPageCount";
 import type {
   ExplainSlideResponse,
+  ExportWhiteboardRequest,
+  ExportWhiteboardResponse,
   GenerateQuizRequest,
   GenerateQuizResponse,
   QuizPlan,
@@ -598,6 +602,12 @@ function TutorWorkspace() {
   const [quizPlan, setQuizPlan] = useState<QuizPlan | null>(null);
   const quizRequestSeqRef = useRef<number>(0);
 
+  // Stage 24: Export & Share Whiteboard Study Sheet PDF State + Synchronous Double-Tap Lock
+  const [exportingPdf, setExportingPdf] = useState<boolean>(false);
+  const exportingPdfRef = useRef<boolean>(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const exportNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // Audio-Visual Sync Engine State (expo-audio at 50ms update cadence for smooth progressive drawing)
   const player = useAudioPlayer(null, { updateInterval: 50 });
   const status = useAudioPlayerStatus(player);
@@ -691,6 +701,23 @@ function TutorWorkspace() {
     setAudioModeAsync({ playsInSilentMode: true }).catch(() => {
       // Non-fatal if audio mode configuration is restricted
     });
+    return () => {
+      if (exportNoticeTimerRef.current) {
+        clearTimeout(exportNoticeTimerRef.current);
+        exportNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const showExportNotice = useCallback((message: string) => {
+    if (exportNoticeTimerRef.current) {
+      clearTimeout(exportNoticeTimerRef.current);
+    }
+    setExportNotice(message);
+    exportNoticeTimerRef.current = setTimeout(() => {
+      setExportNotice(null);
+      exportNoticeTimerRef.current = null;
+    }, 4000);
   }, []);
 
   const getAuthHeaders = (): RequestAuthHeaders => ({
@@ -1216,6 +1243,7 @@ function TutorWorkspace() {
     setStepAudioUris([]);
     setStepIndex(0);
     setError(null);
+    setExportNotice(null);
     setChatInput("");
     freeHistoryRef.current = [];
     setIsFreeMode(!pdfFile && !activeLectureMeta);
@@ -3112,6 +3140,127 @@ function TutorWorkspace() {
     );
   };
 
+  // Stage 24: Export & Share Whiteboard Study Sheet PDF (Zero new native deps)
+  const handleExportPdf = async () => {
+    // STRICT DOUBLE-TAP GUARD (ref + state)
+    if (
+      exportingPdf ||
+      exportingPdfRef.current ||
+      !result ||
+      !result.plan?.steps?.length
+    ) {
+      return;
+    }
+
+    exportingPdfRef.current = true;
+    setExportingPdf(true);
+    setError(null);
+    setExportNotice(null);
+    setOptionsMenuOpen(false);
+    setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
+
+    try {
+      const payload: ExportWhiteboardRequest = {
+        title: result.plan.title || attachedPdfName || "ملخص السبورة",
+        steps: result.plan.steps,
+        include_narrations: true,
+      };
+      const resp = await postJson<ExportWhiteboardResponse>(
+        `${API_BASE_URL}/api/export-pdf`,
+        payload,
+        REQUEST_TIMEOUT_MS,
+        getAuthHeaders()
+      );
+
+      const rawFilename =
+        typeof resp?.filename === "string" ? resp.filename.trim() : "";
+      const safeStem = rawFilename
+        .replace(/\.pdf$/i, "")
+        .replace(/[^A-Za-z0-9._-]/g, "_")
+        .replace(/^[_.-]+|[_.-]+$/g, "");
+      const safeName = safeStem ? `${safeStem}.pdf` : "Lawh_Study_Sheet.pdf";
+      const pageCount =
+        typeof resp?.page_count === "number" && resp.page_count > 0
+          ? resp.page_count
+          : 1;
+
+      if (Platform.OS === "ios") {
+        if (!FileSystem.cacheDirectory || !resp?.pdf_base64) {
+          throw new Error(
+            "تعذر حفظ ملف PDF مؤقتاً على الجهاز. • Unable to access local cache directory for PDF export."
+          );
+        }
+        const localUri = `${FileSystem.cacheDirectory}${safeName}`;
+        await FileSystem.writeAsStringAsync(localUri, resp.pdf_base64, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+        await Share.share({ url: localUri, title: safeName });
+        showExportNotice(
+          `تم تجهيز ملف PDF (${pageCount} صفحة) • Study sheet PDF ready`
+        );
+      } else {
+        const rawPath =
+          typeof resp?.download_path === "string"
+            ? resp.download_path.trim()
+            : "";
+        const normalizedPath = rawPath
+          ? rawPath.startsWith("/")
+            ? rawPath
+            : `/${rawPath}`
+          : "";
+        const downloadUrl = normalizedPath
+          ? `${API_BASE_URL}${normalizedPath}`
+          : "";
+
+        let openedBrowser = false;
+        if (downloadUrl) {
+          try {
+            await Linking.openURL(downloadUrl);
+            openedBrowser = true;
+            showExportNotice(
+              `تم فتح ملف PDF للتنزيل (${pageCount} صفحة) • Opening PDF download`
+            );
+          } catch {
+            openedBrowser = false;
+          }
+        }
+
+        if (!openedBrowser) {
+          let savedLocal = false;
+          if (FileSystem.cacheDirectory && resp?.pdf_base64) {
+            try {
+              const fallbackUri = `${FileSystem.cacheDirectory}${safeName}`;
+              await FileSystem.writeAsStringAsync(
+                fallbackUri,
+                resp.pdf_base64,
+                {
+                  encoding: FileSystem.EncodingType.Base64,
+                }
+              );
+              savedLocal = true;
+            } catch {
+              savedLocal = false;
+            }
+          }
+          setError(
+            savedLocal
+              ? `تعذر فتح رابط التحميل في المتصفح، تم حفظ نسخة مؤقتة (${safeName}). • Could not open browser download; saved a local cache copy.`
+              : "تعذر فتح رابط تحميل ملف PDF على هذا الجهاز. حاول مرة أخرى. • Could not open PDF download link on this device."
+          );
+        }
+      }
+    } catch (err) {
+      handleApiError(
+        err,
+        "فشل تصدير ملف PDF. حاول مرة أخرى. • Failed to export PDF."
+      );
+    } finally {
+      exportingPdfRef.current = false;
+      setExportingPdf(false);
+    }
+  };
+
   return (
     <View style={styles.root}>
       <StatusBar
@@ -3397,6 +3546,51 @@ function TutorWorkspace() {
                 </Text>
               </Pressable>
 
+              {/* Stage 24: Export & Share Whiteboard Study Sheet PDF */}
+              <Pressable
+                style={[
+                  styles.exportOptionsRow,
+                  (!result || !result.plan?.steps?.length || exportingPdf) &&
+                    styles.quizOptionsRowDisabled,
+                ]}
+                onPress={() => void handleExportPdf()}
+                disabled={!result || !result.plan?.steps?.length || exportingPdf}
+                accessibilityLabel="Export whiteboard study sheet as PDF"
+              >
+                <View style={styles.quizOptionsTextCol}>
+                  <Text
+                    style={[
+                      styles.exportOptionsLabel,
+                      (!result || !result.plan?.steps?.length) &&
+                        styles.quizOptionsLabelDisabled,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {exportingPdf
+                      ? "جاري تجهيز ملف PDF..."
+                      : "📄 تصدير PDF • Export PDF"}
+                  </Text>
+                  {!result && (
+                    <Text style={styles.quizOptionsHint} numberOfLines={1}>
+                      اشرح شريحة أو اسأل سؤالاً أولاً
+                    </Text>
+                  )}
+                </View>
+                {exportingPdf ? (
+                  <ActivityIndicator size="small" color="#2563EB" />
+                ) : (
+                  <Text
+                    style={[
+                      styles.exportOptionsChevron,
+                      (!result || !result.plan?.steps?.length) &&
+                        styles.quizOptionsLabelDisabled,
+                    ]}
+                  >
+                    ›
+                  </Text>
+                )}
+              </Pressable>
+
               <View style={styles.optionsDivider} />
 
               {/* Row 1: Board Mode (AUTO | WB | PDF, locked to WB when no PDF loaded) */}
@@ -3484,6 +3678,24 @@ function TutorWorkspace() {
         </View>
       )}
 
+      {/* Stage 24: Dismissible Floating Export Confirmation Toast */}
+      {!error && exportNotice && (
+        <View
+          pointerEvents="box-none"
+          style={[styles.floatingErrorWrap, { top: insets.top + 56 }]}
+        >
+          <Pressable
+            style={[styles.floatingNoticeToast, { maxWidth: hudMaxWidth }]}
+            onPress={() => setExportNotice(null)}
+          >
+            <Text style={styles.floatingNoticeText} numberOfLines={2}>
+              {exportNotice}
+            </Text>
+            <Text style={styles.floatingNoticeDismiss}>✕</Text>
+          </Pressable>
+        </View>
+      )}
+
       {/* ================================================================= */}
       {/* LAYER 2: Unified Bottom Stack (Captions, Slim Player, PDF Chip,   */}
       {/*          & Unified Bottom Chat Dock with + and Smart Glowing ↑)   */}
@@ -3521,20 +3733,22 @@ function TutorWorkspace() {
             </View>
           )}
 
-          {/* 2B. Slim Light Playback / Status Strip (Only while loading or lecture active) */}
-          {isBusy ? (
+          {/* 2B. Slim Light Playback / Status Strip (Only while loading, exporting PDF, or lecture active) */}
+          {isBusy || exportingPdf ? (
             <View style={styles.slimStatusPill}>
               <ActivityIndicator size="small" color="#2563EB" />
               <Text style={styles.slimStatusText} numberOfLines={1}>
-                {visionLoading
-                  ? "جاري قراءة الصورة وشرحها... • Analyzing photo..."
-                  : askLoading
-                    ? "Answering & voicing follow-up..."
-                    : hasAttachedPdf
-                      ? `Analyzing & voicing page ${selectedPage}...`
-                      : freeSearchEnabled
-                        ? "Researching & voicing explanation..."
-                        : "Thinking & voicing explanation..."}
+                {exportingPdf
+                  ? "جاري تجهيز ملف PDF... • Generating study sheet PDF..."
+                  : visionLoading
+                    ? "جاري قراءة الصورة وشرحها... • Analyzing photo..."
+                    : askLoading
+                      ? "Answering & voicing follow-up..."
+                      : hasAttachedPdf
+                        ? `Analyzing & voicing page ${selectedPage}...`
+                        : freeSearchEnabled
+                          ? "Researching & voicing explanation..."
+                          : "Thinking & voicing explanation..."}
               </Text>
             </View>
           ) : result && currentStep ? (
@@ -4194,6 +4408,32 @@ const styles = StyleSheet.create({
     marginTop: -1,
     includeFontPadding: false,
   },
+  exportOptionsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    backgroundColor: "#F0FDF4",
+    borderWidth: 1,
+    borderColor: "#BBF7D0",
+    borderRadius: 11,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  exportOptionsLabel: {
+    fontSize: 12.5,
+    lineHeight: 19,
+    fontWeight: "800",
+    color: "#047857",
+    includeFontPadding: false,
+  },
+  exportOptionsChevron: {
+    fontSize: 18,
+    fontWeight: "700",
+    color: "#059669",
+    marginTop: -1,
+    includeFontPadding: false,
+  },
   signInPillBtn: {
     backgroundColor: "#2563EB",
     borderRadius: 999,
@@ -4397,6 +4637,39 @@ const styles = StyleSheet.create({
   },
   floatingErrorDismiss: {
     color: "#991B1B",
+    fontSize: 13,
+    fontWeight: "800",
+    paddingHorizontal: 4,
+    includeFontPadding: false,
+  },
+  floatingNoticeToast: {
+    width: "100%",
+    alignSelf: "center",
+    backgroundColor: "#ECFDF5",
+    borderWidth: 1,
+    borderColor: "#6EE7B7",
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    shadowColor: "#065F46",
+    shadowOpacity: 0.12,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 5,
+  },
+  floatingNoticeText: {
+    flex: 1,
+    color: "#047857",
+    fontSize: 12,
+    fontWeight: "700",
+    includeFontPadding: false,
+  },
+  floatingNoticeDismiss: {
+    color: "#065F46",
     fontSize: 13,
     fontWeight: "800",
     paddingHorizontal: 4,
