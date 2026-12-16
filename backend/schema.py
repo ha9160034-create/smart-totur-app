@@ -422,6 +422,38 @@ class LecturePlan(BaseModel):
     )
 
 
+class StudentAnnotationFocus(BaseModel):
+    """Optional student pointer/highlight focus on the active whiteboard or PDF slide."""
+    mode: Literal["whiteboard", "pdf_overlay"] = "whiteboard"
+    bbox: Optional[BoundingBox] = None
+    active_step_id: Optional[int] = Field(default=None, ge=1, le=500)
+    selected_elements: List[str] = Field(default_factory=list, max_length=12)
+    note: Optional[str] = Field(default=None, max_length=400)
+
+    @model_validator(mode="after")
+    def normalize_annotation_focus(self) -> "StudentAnnotationFocus":
+        if self.bbox is not None:
+            if self.bbox.ymin > self.bbox.ymax:
+                self.bbox.ymin, self.bbox.ymax = self.bbox.ymax, self.bbox.ymin
+            if self.bbox.xmin > self.bbox.xmax:
+                self.bbox.xmin, self.bbox.xmax = self.bbox.xmax, self.bbox.xmin
+
+        cleaned_elements: List[str] = []
+        for item in self.selected_elements:
+            text = str(item or "").strip()
+            if text:
+                cleaned_elements.append(text[:280])
+                if len(cleaned_elements) >= 12:
+                    break
+        self.selected_elements = cleaned_elements
+
+        if self.note is not None:
+            cleaned_note = self.note.strip()
+            self.note = cleaned_note or None
+
+        return self
+
+
 class FreeAskHistoryTurn(BaseModel):
     """Validated prior conversation turn for standalone free-form tutor continuity."""
     question: str = Field(default="", max_length=1200)
@@ -444,6 +476,10 @@ class FreeAskRequest(BaseModel):
         default=None,
         max_length=12,
         description="Optional prior conversation turns [{question, summary}] for multi-turn continuity.",
+    )
+    annotation_focus: Optional[StudentAnnotationFocus] = Field(
+        default=None,
+        description="Optional student whiteboard highlight/pointer focus region.",
     )
 
 

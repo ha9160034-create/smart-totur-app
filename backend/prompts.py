@@ -247,12 +247,105 @@ _QA_BOARD_MODE_OVERRIDES: dict[BoardMode, str] = {
 }
 
 
+def _format_annotation_focus_block(annotation_focus: Any) -> str:
+    """Format a StudentAnnotationFocus model or dict into a high-priority prompt block."""
+    if annotation_focus is None:
+        return ""
+
+    if isinstance(annotation_focus, dict):
+        raw_mode = annotation_focus.get("mode")
+        raw_bbox = annotation_focus.get("bbox")
+        raw_step_id = annotation_focus.get("active_step_id")
+        raw_elements = annotation_focus.get("selected_elements")
+        raw_note = annotation_focus.get("note")
+    else:
+        raw_mode = getattr(annotation_focus, "mode", None)
+        raw_bbox = getattr(annotation_focus, "bbox", None)
+        raw_step_id = getattr(annotation_focus, "active_step_id", None)
+        raw_elements = getattr(annotation_focus, "selected_elements", None)
+        raw_note = getattr(annotation_focus, "note", None)
+
+    mode = str(raw_mode or "whiteboard").strip().lower()
+    if mode not in ("whiteboard", "pdf_overlay"):
+        mode = "whiteboard"
+
+    bbox_line: Optional[str] = None
+    if raw_bbox is not None:
+        if isinstance(raw_bbox, dict):
+            ymin_val = raw_bbox.get("ymin")
+            xmin_val = raw_bbox.get("xmin")
+            ymax_val = raw_bbox.get("ymax")
+            xmax_val = raw_bbox.get("xmax")
+        else:
+            ymin_val = getattr(raw_bbox, "ymin", None)
+            xmin_val = getattr(raw_bbox, "xmin", None)
+            ymax_val = getattr(raw_bbox, "ymax", None)
+            xmax_val = getattr(raw_bbox, "xmax", None)
+        if all(v is not None for v in (ymin_val, xmin_val, ymax_val, xmax_val)):
+            try:
+                ymin, ymax = sorted((max(0, min(1000, int(ymin_val))), max(0, min(1000, int(ymax_val)))))
+                xmin, xmax = sorted((max(0, min(1000, int(xmin_val))), max(0, min(1000, int(xmax_val)))))
+                bbox_line = (
+                    f"- Highlighted normalized [0..1000] bbox: "
+                    f"ymin={ymin}, xmin={xmin}, ymax={ymax}, xmax={xmax}"
+                )
+            except (TypeError, ValueError):
+                bbox_line = None
+
+    step_id: Optional[int] = None
+    if raw_step_id is not None:
+        try:
+            parsed_step = int(raw_step_id)
+            if 1 <= parsed_step <= 500:
+                step_id = parsed_step
+        except (TypeError, ValueError):
+            step_id = None
+
+    cleaned_elements: list[str] = []
+    if isinstance(raw_elements, list):
+        for elem in raw_elements:
+            txt = str(elem or "").strip()
+            if txt:
+                cleaned_elements.append(txt[:280])
+                if len(cleaned_elements) >= 12:
+                    break
+
+    cleaned_note = str(raw_note or "").strip()[:400]
+
+    if not any((bbox_line, step_id is not None, cleaned_elements, cleaned_note)):
+        return ""
+
+    lines: list[str] = [
+        "### STUDENT ANNOTATION / HIGHLIGHT FOCUS (HIGHEST PRIORITY):",
+        f"- Focus surface mode: `{mode}`",
+    ]
+    if step_id is not None:
+        lines.append(f"- Active teaching step referenced by student: Step {step_id}")
+    if bbox_line:
+        lines.append(bbox_line)
+    if cleaned_elements:
+        lines.append("- Highlighted / selected board elements:")
+        for idx, elem in enumerate(cleaned_elements, start=1):
+            lines.append(f"  {idx}. {elem}")
+    if cleaned_note:
+        lines.append(f"- Student's annotation note: \"{cleaned_note}\"")
+
+    lines.extend(
+        [
+            "- **MANDATORY FOCUS DIRECTIVE:** Address the exact circled/highlighted part above directly in **1 to 3 concise, focused teaching steps** (`steps.length` between 1 and 3). Do NOT re-teach unrelated sections of the slide or board.",
+            "- **STRICT ZERO-WIPE:** When in `whiteboard` or `auto` mode, NEVER emit `{\"type\": \"clear_board\"}` — append your focused clarification cleanly onto the existing infinite canvas.",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def build_qa_system_prompt(
     board_mode: BoardMode = "auto",
     current_plan_context: Optional[str] = None,
     rag_context: Optional[str] = None,
+    annotation_focus: Optional[Any] = None,
 ) -> str:
-    """Return the focused 1-3 step Q&A professor prompt with slide context and full-lecture RAG."""
+    """Return the focused 1-3 step Q&A professor prompt with slide context, full-lecture RAG, and optional annotation focus."""
     if board_mode not in _QA_BOARD_MODE_OVERRIDES:
         raise ValueError(f"Unsupported board_mode: {board_mode!r}")
 
@@ -271,6 +364,10 @@ def build_qa_system_prompt(
             "\n\n### RELEVANT EXCERPTS FROM ACROSS THIS LECTURE PDF (FULL-DOCUMENT RAG):\n"
             f"{cleaned_rag}"
         )
+
+    focus_block = _format_annotation_focus_block(annotation_focus)
+    if focus_block:
+        prompt += f"\n\n{focus_block}"
 
     return prompt
 
@@ -308,8 +405,9 @@ def build_free_tutor_system_prompt(
     grounded_facts: Optional[str] = None,
     sources: Optional[list[str]] = None,
     history: Optional[list[Any]] = None,
+    annotation_focus: Optional[Any] = None,
 ) -> str:
-    """Build the standalone no-PDF free-form tutor prompt with optional web grounding and multi-turn history."""
+    """Build the standalone no-PDF free-form tutor prompt with optional web grounding, multi-turn history, and annotation focus."""
     prompt = FREE_TUTOR_SYSTEM_PROMPT
 
     cleaned_history: list[str] = []
@@ -328,6 +426,8 @@ def build_free_tutor_system_prompt(
             if q or s:
                 cleaned_history.append(f"Turn {idx} — Q: {q[:240]} | Taught: {s[:360]}")
 
+    focus_block = _format_annotation_focus_block(annotation_focus)
+
     if cleaned_history:
         prompt += (
             "\n\n### MULTI-TURN FOLLOW-UP MODE (STRICT ZERO-WIPE, NO GREETINGS):\n"
@@ -337,12 +437,22 @@ def build_free_tutor_system_prompt(
             "- Prior turns already drawn on the whiteboard:\n"
             + "\n".join(cleaned_history)
         )
+    elif focus_block:
+        prompt += (
+            "\n\n### ANNOTATED WHITEBOARD FOLLOW-UP MODE (STRICT ZERO-WIPE, NO GREETINGS):\n"
+            "- The student highlighted specific part(s) of the active whiteboard and asked a targeted follow-up.\n"
+            "- Answer concisely in **1 to 3 focused steps** (`steps.length` between 1 and 3).\n"
+            "- **STRICTLY FORBIDDEN:** Do NOT greet the student, do NOT re-introduce unrelated sections, and NEVER emit `clear_board`."
+        )
     else:
         prompt += (
             "\n\n### INITIAL STANDALONE EXPLANATION MODE (NO PDF SLIDE):\n"
             "- Jump straight into teaching the student's question visually from scratch in **4 to 6 rich, logically sequenced steps** (`steps.length` between 4 and 6).\n"
             "- Include a clear mental analogy, worked visual/quantitative example, and crisp takeaway or source note."
         )
+
+    if focus_block:
+        prompt += f"\n\n{focus_block}"
 
     cleaned_facts = (grounded_facts or "").strip()
     cleaned_sources = [str(s).strip() for s in (sources or []) if str(s).strip()]

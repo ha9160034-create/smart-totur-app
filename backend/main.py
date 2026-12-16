@@ -37,6 +37,7 @@ from schema import (
     BoardSessionDetail,
     BoardSessionListResponse,
     BoardSessionSummary,
+    BoundingBox,
     ExplainCloudLectureRequest,
     ExplainSlideResponse,
     FreeAskRequest,
@@ -44,6 +45,7 @@ from schema import (
     RedeemCodeRequest,
     RedeemCodeResponse,
     SaveBoardSessionRequest,
+    StudentAnnotationFocus,
     VisualAction,
 )
 
@@ -358,6 +360,87 @@ def _render_pdf_page_in_memory(
         width_px, height_px = pix.width, pix.height
 
     return jpeg_bytes, total_pages, width_px, height_px, page_text
+
+
+def _crop_slide_region_in_memory(image_bytes: bytes, bbox: BoundingBox) -> Optional[bytes]:
+    """
+    Crop a normalized [0..1000] BoundingBox region from an in-memory slide image using PyMuPDF,
+    with ~8% padding per side (clamped to page rect, minimum 96px width/height or full dimension).
+    Never raises — returns None safely on any decoding or geometry error.
+    """
+    if not image_bytes or bbox is None:
+        return None
+    try:
+        native_w: Optional[float] = None
+        native_h: Optional[float] = None
+        try:
+            src_pix = fitz.Pixmap(image_bytes)
+            if src_pix.width > 0 and src_pix.height > 0:
+                native_w = float(src_pix.width)
+                native_h = float(src_pix.height)
+        except Exception:
+            native_w = None
+            native_h = None
+
+        try:
+            doc = fitz.open(stream=image_bytes, filetype="jpeg")
+        except Exception:
+            doc = fitz.open(stream=image_bytes)
+
+        with doc:
+            if doc.page_count < 1:
+                return None
+            page = doc.load_page(0)
+            rect = page.rect
+            img_w = float(rect.width)
+            img_h = float(rect.height)
+            if img_w <= 0.0 or img_h <= 0.0:
+                return None
+
+            scale_x = (native_w / img_w) if (native_w and img_w > 0.0) else 1.0
+            scale_y = (native_h / img_h) if (native_h and img_h > 0.0) else 1.0
+
+            ymin, ymax = sorted(
+                (max(0, min(1000, int(bbox.ymin))), max(0, min(1000, int(bbox.ymax))))
+            )
+            xmin, xmax = sorted(
+                (max(0, min(1000, int(bbox.xmin))), max(0, min(1000, int(bbox.xmax))))
+            )
+
+            x0 = (xmin / 1000.0) * img_w
+            y0 = (ymin / 1000.0) * img_h
+            x1 = (xmax / 1000.0) * img_w
+            y1 = (ymax / 1000.0) * img_h
+
+            cx = (x0 + x1) * 0.5
+            cy = (y0 + y1) * 0.5
+            min_w = min(96.0 / max(scale_x, 1e-3), img_w)
+            min_h = min(96.0 / max(scale_y, 1e-3), img_h)
+            target_w = min(img_w, max((x1 - x0) * 1.16, min_w))
+            target_h = min(img_h, max((y1 - y0) * 1.16, min_h))
+
+            crop_x0 = max(0.0, cx - target_w * 0.5)
+            crop_y0 = max(0.0, cy - target_h * 0.5)
+            crop_x1 = crop_x0 + target_w
+            crop_y1 = crop_y0 + target_h
+
+            if crop_x1 > img_w:
+                crop_x1 = img_w
+                crop_x0 = max(0.0, img_w - target_w)
+            if crop_y1 > img_h:
+                crop_y1 = img_h
+                crop_y0 = max(0.0, img_h - target_h)
+
+            clip_rect = fitz.Rect(crop_x0, crop_y0, crop_x1, crop_y1) & rect
+            if clip_rect.is_empty or clip_rect.width <= 0.0 or clip_rect.height <= 0.0:
+                return None
+
+            matrix = fitz.Matrix(scale_x, scale_y)
+            pix = page.get_pixmap(matrix=matrix, clip=clip_rect, colorspace=fitz.csRGB, alpha=False)
+            return pix.tobytes(output="jpeg", jpg_quality=88)
+    except Exception as exc:
+        logger.warning("Failed to crop slide annotation region safely: %s", exc)
+        return None
 
 
 def _extract_all_pdf_pages_in_memory(
@@ -1154,6 +1237,10 @@ class AskSlideRequest(BaseModel):
         default=None,
         max_length=2500,
         description="Optional summary of the active slide's explanation for conversational continuity.",
+    )
+    annotation_focus: Optional[StudentAnnotationFocus] = Field(
+        default=None,
+        description="Optional student pointer/highlight focus on the active slide or whiteboard.",
     )
 
 
@@ -2420,6 +2507,8 @@ async def _generate_plan_with_fallback(
     image_mime_type: str = "image/jpeg",
     genai_client: Optional[genai.Client] = None,
     is_byok: bool = False,
+    extra_image_bytes: Optional[bytes] = None,
+    extra_image_mime_type: str = "image/jpeg",
 ) -> tuple[LecturePlan, str]:
     """
     Call official google-genai SDK asynchronously across model_chain with transient 503/429
@@ -2446,6 +2535,13 @@ async def _generate_plan_with_fallback(
             genai_types.Part.from_bytes(
                 data=image_bytes,
                 mime_type=image_mime_type,
+            )
+        )
+    if extra_image_bytes:
+        contents.append(
+            genai_types.Part.from_bytes(
+                data=extra_image_bytes,
+                mime_type=extra_image_mime_type,
             )
         )
     contents.append(user_instruction)
@@ -3130,11 +3226,25 @@ async def ask_slide_question(
         )
 
         # 2. Build focused 1-3 step Q&A prompt & run Gemini fallback chain
+        focused_crop_bytes: Optional[bytes] = None
+        if (
+            image_bytes is not None
+            and payload.annotation_focus is not None
+            and payload.annotation_focus.mode == "pdf_overlay"
+            and payload.annotation_focus.bbox is not None
+        ):
+            focused_crop_bytes = await asyncio.to_thread(
+                _crop_slide_region_in_memory,
+                image_bytes,
+                payload.annotation_focus.bbox,
+            )
+
         model_chain = _build_model_fallback_chain(use_deep_model=False)
         system_prompt = build_qa_system_prompt(
             board_mode=effective_board_mode,
             current_plan_context=payload.current_plan_context,
             rag_context=rag_context,
+            annotation_focus=payload.annotation_focus,
         )
         user_instruction = (
             f"Student question about slide page {payload.page_number}: \"{cleaned_question}\"\n"
@@ -3143,14 +3253,33 @@ async def ask_slide_question(
             f"Follow board_mode='{effective_board_mode}' strictly, NEVER emit clear_board when using whiteboard/auto mode, "
             f"and populate real multi-line `code` for any wb_code action."
         )
+        if payload.annotation_focus is not None:
+            if focused_crop_bytes is not None:
+                user_instruction += (
+                    "\nANNOTATION FOCUS: A zoomed-in crop of the exact PDF slide region the student circled/highlighted "
+                    "is attached as the second image. Inspect it carefully and explain that exact circled region directly "
+                    "in 1 to 3 focused steps without wiping the whiteboard (strictly zero-wipe; NEVER emit clear_board in whiteboard/auto mode)."
+                )
+            elif payload.annotation_focus.mode == "pdf_overlay":
+                user_instruction += (
+                    "\nANNOTATION FOCUS: The student highlighted a specific region on the PDF slide (see the STUDENT ANNOTATION / HIGHLIGHT FOCUS section). "
+                    "Address that exact highlighted region directly in 1 to 3 focused steps without wiping the whiteboard (strictly zero-wipe; NEVER emit clear_board in whiteboard/auto mode)."
+                )
+            else:
+                user_instruction += (
+                    "\nANNOTATION FOCUS: The student highlighted specific whiteboard element(s) (see the STUDENT ANNOTATION / HIGHLIGHT FOCUS section). "
+                    "Point directly at and clarify those exact highlighted elements in 1 to 3 focused steps without wiping the board (strictly zero-wipe; NEVER emit clear_board)."
+                )
 
         logger.info(
-            "Answering Q&A | auth=%s | lecture=%s | page=%d | mode=%s | has_img=%s | has_rag=%s | rem_credits=%d | q=%r",
+            "Answering Q&A | auth=%s | lecture=%s | page=%d | mode=%s | has_img=%s | has_crop=%s | has_focus=%s | has_rag=%s | rem_credits=%d | q=%r",
             auth.user_id or auth.guest_id,
             payload.lecture_id,
             payload.page_number,
             effective_board_mode,
             image_bytes is not None,
+            focused_crop_bytes is not None,
+            payload.annotation_focus is not None,
             bool(rag_context),
             remaining_credits,
             cleaned_question[:80],
@@ -3158,6 +3287,7 @@ async def ask_slide_question(
 
         plan, used_model = await _generate_plan_with_fallback(
             image_bytes=image_bytes,
+            extra_image_bytes=focused_crop_bytes,
             system_prompt=system_prompt,
             user_instruction=user_instruction,
             model_chain=model_chain,
@@ -3340,27 +3470,35 @@ async def ask_free_question(
             )
 
         # Stage 2: Structured LecturePlan generation in strict whiteboard-only zero-wipe mode
-        is_followup = bool(payload.history)
+        is_followup = bool(payload.history or payload.annotation_focus)
         model_chain = _build_model_fallback_chain(use_deep_model=False)
         system_prompt = build_free_tutor_system_prompt(
             grounded_facts=grounded_facts,
             sources=sources,
             history=payload.history,
+            annotation_focus=payload.annotation_focus,
         )
         step_target = "1 to 3 focused follow-up steps" if is_followup else "4 to 6 rich teaching steps"
         user_instruction = (
             f"Student question: \"{cleaned_question}\"\n"
-            f"Teach this clearly from scratch on the whiteboard in {step_target} using warm White Saudi Educational Arabic "
+            f"Teach this clearly on the whiteboard in {step_target} using warm White Saudi Educational Arabic "
             f"(no harakat or raw symbols in speech_ar, Arabic classifier nouns before English terms). "
             f"Use mode='whiteboard' for every step, NEVER emit clear_board or bbox, choose subject-appropriate visual tools "
             f"(wb_equation, wb_diagram, wb_table, wb_flow_card, wb_note; use wb_code ONLY for programming topics), "
             f"and return a valid LecturePlan JSON."
         )
+        if payload.annotation_focus is not None:
+            user_instruction += (
+                "\nANNOTATION FOCUS: The student highlighted specific element(s) on the whiteboard "
+                "(see the STUDENT ANNOTATION / HIGHLIGHT FOCUS section). Address those exact highlighted "
+                "whiteboard elements directly in 1 to 3 focused steps without wiping the board (strictly zero-wipe; NEVER emit clear_board)."
+            )
 
         logger.info(
-            "Free Q&A | auth=%s | followup=%s | search=%s | grounded_sources=%d | rem_credits=%d | q=%r",
+            "Free Q&A | auth=%s | followup=%s | has_focus=%s | search=%s | grounded_sources=%d | rem_credits=%d | q=%r",
             auth.user_id or auth.guest_id,
             is_followup,
+            payload.annotation_focus is not None,
             payload.search_sources,
             len(sources),
             remaining_credits,
