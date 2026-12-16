@@ -601,4 +601,116 @@ class RedeemCodeResponse(BaseModel):
     message: str
 
 
+# ---------------------------------------------------------------------------
+# Stage 23: Interactive "Test Me" Quiz Mode Schemas
+# ---------------------------------------------------------------------------
+class QuizQuestion(BaseModel):
+    """Single multiple-choice quiz question (lightweight schema for Gemini JSON output)."""
+    id: int = Field(..., description="1-based sequential question identifier.")
+    question: str = Field(
+        ...,
+        description="Sharp conceptual exam question in White Saudi Educational Arabic with English technical terms.",
+    )
+    options: List[str] = Field(
+        ...,
+        description="Strictly 4 plausible, distinct answer choices.",
+    )
+    correct_index: int = Field(
+        ...,
+        description="0-based index (0..3) of the single correct option inside options.",
+    )
+    explanation: str = Field(
+        ...,
+        description="Concise 1-2 sentence explanation of why the correct option is right.",
+    )
+    difficulty: Literal["easy", "medium", "hard"] = Field(
+        default="medium",
+        description="Difficulty level: easy, medium, or hard.",
+    )
+
+    @model_validator(mode="after")
+    def validate_quiz_question(self) -> "QuizQuestion":
+        self.id = max(1, int(self.id))
+
+        cleaned_question = str(self.question or "").strip()
+        if not cleaned_question:
+            raise ValueError("QuizQuestion.question cannot be empty.")
+        self.question = cleaned_question
+
+        cleaned_explanation = str(self.explanation or "").strip()
+        if not cleaned_explanation:
+            raise ValueError("QuizQuestion.explanation cannot be empty.")
+        self.explanation = cleaned_explanation
+
+        cleaned_options = [str(opt or "").strip() for opt in (self.options or [])]
+        if len(cleaned_options) != 4 or any(not opt for opt in cleaned_options):
+            raise ValueError("QuizQuestion.options must contain strictly 4 non-empty options.")
+        self.options = cleaned_options
+
+        if isinstance(self.correct_index, bool) or not (0 <= int(self.correct_index) <= 3):
+            raise ValueError("QuizQuestion.correct_index must be between 0 and 3.")
+        self.correct_index = int(self.correct_index)
+
+        return self
+
+
+class QuizPlan(BaseModel):
+    """Structured interactive MCQ quiz payload returned by Gemini."""
+    topic_title: str = Field(..., description="Concise quiz topic title.")
+    questions: List[QuizQuestion] = Field(
+        ...,
+        description="Ordered list of 3 to 5 exam-style multiple-choice questions.",
+    )
+
+    @model_validator(mode="after")
+    def validate_quiz_plan(self) -> "QuizPlan":
+        cleaned_title = str(self.topic_title or "").strip()
+        if not cleaned_title:
+            raise ValueError("QuizPlan.topic_title cannot be empty.")
+        self.topic_title = cleaned_title
+
+        if len(self.questions) < 3:
+            raise ValueError("QuizPlan.questions must contain at least 3 questions.")
+        if len(self.questions) > 5:
+            self.questions = self.questions[:5]
+
+        for idx, q in enumerate(self.questions, start=1):
+            q.id = idx
+
+        return self
+
+
+class GenerateQuizRequest(BaseModel):
+    """Request payload for POST /api/quiz."""
+    mode: Literal["pdf_slide", "free_board"]
+    lecture_id: Optional[str] = Field(default=None, max_length=64)
+    page_number: Optional[int] = Field(default=None, ge=1, le=5000)
+    board_summary: Optional[str] = Field(default=None, max_length=4000)
+    question_count: int = Field(default=3)
+
+    @model_validator(mode="after")
+    def normalize_quiz_request(self) -> "GenerateQuizRequest":
+        self.question_count = max(3, min(5, int(self.question_count)))
+
+        if self.lecture_id is not None:
+            stripped_lid = self.lecture_id.strip()
+            self.lecture_id = stripped_lid or None
+
+        if self.board_summary is not None:
+            stripped_summary = self.board_summary.strip()
+            self.board_summary = stripped_summary or None
+
+        return self
+
+
+class GenerateQuizResponse(BaseModel):
+    """Response payload returned by POST /api/quiz."""
+    quiz: QuizPlan
+    credits_remaining: Optional[int] = None
+    plan: Optional[str] = None
+    is_admin: bool = False
+    byok_active: bool = False
+
+
+
 

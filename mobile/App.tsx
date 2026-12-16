@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -39,7 +39,14 @@ import {
   type CachedPageSummary,
   type LectureSummary,
 } from "./src/components/LibraryModal";
+import { QuizModal } from "./src/components/QuizModal";
 import { SmartBoardCanvas } from "./src/components/SmartBoardCanvas";
+import {
+  StudentAnnotationToolbar,
+  type StudentAnnotationFocusPayload,
+  type StudentAnnotationTool,
+  type StudentStroke,
+} from "./src/components/StudentAnnotationLayer";
 import {
   clearByokKey,
   loadByokConfig,
@@ -57,6 +64,10 @@ import {
 import { extractLocalPdfPageCount } from "./src/utils/pdfPageCount";
 import type {
   ExplainSlideResponse,
+  GenerateQuizRequest,
+  GenerateQuizResponse,
+  QuizPlan,
+  QuizQuestion,
   TeachingStep,
   WordTiming,
 } from "./src/types/schema";
@@ -235,6 +246,8 @@ const BOARD_MODE_SHORT_LABELS: Record<BoardMode, string> = {
 };
 
 const PLAYBACK_SPEEDS: PlaybackSpeed[] = [1.0, 1.25, 1.5];
+const DEFAULT_ANNOTATION_QUESTION =
+  "اشرح لي هذا الجزء المحدد بالتفصيل خطوة بخطوة";
 
 /**
  * Wrap embedded English phrases with Unicode Left-to-Right Isolate markers (\u2066...\u2069)
@@ -309,7 +322,7 @@ function requestJson<T>(
 
 function postJson<T>(
   url: string,
-  body: Record<string, unknown>,
+  body: object,
   timeoutMs: number = REQUEST_TIMEOUT_MS,
   authHeaders?: RequestAuthHeaders
 ): Promise<T> {
@@ -569,6 +582,21 @@ function TutorWorkspace() {
   const [askLoading, setAskLoading] = useState<boolean>(false);
   const [isFreeMode, setIsFreeMode] = useState<boolean>(true);
   const [freeSearchEnabled, setFreeSearchEnabled] = useState<boolean>(true);
+
+  // Stage 22: Student Pointer & Annotation Tool State
+  const [annotationMode, setAnnotationMode] = useState<boolean>(false);
+  const [annotationTool, setAnnotationTool] =
+    useState<StudentAnnotationTool>("highlighter");
+  const [studentStrokes, setStudentStrokes] = useState<StudentStroke[]>([]);
+  const [annotationFocus, setAnnotationFocus] =
+    useState<StudentAnnotationFocusPayload | null>(null);
+
+  // Stage 23: Interactive "Test Me" Quiz Mode State
+  const [quizModalVisible, setQuizModalVisible] = useState<boolean>(false);
+  const [quizLoading, setQuizLoading] = useState<boolean>(false);
+  const [quizError, setQuizError] = useState<string | null>(null);
+  const [quizPlan, setQuizPlan] = useState<QuizPlan | null>(null);
+  const quizRequestSeqRef = useRef<number>(0);
 
   // Audio-Visual Sync Engine State (expo-audio at 50ms update cadence for smooth progressive drawing)
   const player = useAudioPlayer(null, { updateInterval: 50 });
@@ -917,7 +945,59 @@ function TutorWorkspace() {
     }
   };
 
+  const resetStudentAnnotations = useCallback(() => {
+    setAnnotationMode(false);
+    setStudentStrokes([]);
+    setAnnotationFocus(null);
+  }, []);
+
+  const resetQuizState = useCallback(() => {
+    quizRequestSeqRef.current += 1;
+    setQuizModalVisible(false);
+    setQuizLoading(false);
+    setQuizError(null);
+    setQuizPlan(null);
+  }, []);
+
+  const handleAddStudentStroke = useCallback((stroke: StudentStroke) => {
+    setStudentStrokes((prev) => [...prev.slice(-24), stroke]);
+  }, []);
+
+  const handleUndoStudentStroke = () => {
+    if (studentStrokes.length <= 1) {
+      setAnnotationFocus(null);
+    }
+    setStudentStrokes((prev) => prev.slice(0, -1));
+  };
+
+  const handleClearStudentAnnotations = () => {
+    setStudentStrokes([]);
+    setAnnotationFocus(null);
+  };
+
+  const handleAnnotationContextChange = useCallback(
+    (focus: StudentAnnotationFocusPayload | null) => {
+      setAnnotationFocus(focus);
+    },
+    []
+  );
+
+  const handleToggleAnnotationMode = () => {
+    setAnnotationMode((prev) => {
+      const next = !prev;
+      if (next) {
+        Keyboard.dismiss();
+        setOptionsMenuOpen(false);
+        setPageWheelOpen(false);
+        setImageSourceMenuOpen(false);
+      }
+      return next;
+    });
+  };
+
   const handleSignOut = async () => {
+    resetStudentAnnotations();
+    resetQuizState();
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
     setImageSourceMenuOpen(false);
@@ -1115,6 +1195,8 @@ function TutorWorkspace() {
   };
 
   const handleClearBoard = () => {
+    resetStudentAnnotations();
+    resetQuizState();
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
     setImageSourceMenuOpen(false);
@@ -1140,6 +1222,7 @@ function TutorWorkspace() {
   };
 
   const handleDetachPdf = () => {
+    resetStudentAnnotations();
     pdfPickSeqRef.current += 1;
     setPdfFile(null);
     setActiveLectureMeta(null);
@@ -1174,6 +1257,7 @@ function TutorWorkspace() {
       };
 
       const pickSeq = ++pdfPickSeqRef.current;
+      resetStudentAnnotations();
       pageSummariesRef.current.clear();
       setPickedImage(null);
       setActiveSessionTracking(null);
@@ -1475,6 +1559,7 @@ function TutorWorkspace() {
     const cleanedQuestion = (optionalQuestion ?? "").trim();
 
     Keyboard.dismiss();
+    resetStudentAnnotations();
     setImageSourceMenuOpen(false);
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
@@ -1603,6 +1688,7 @@ function TutorWorkspace() {
     if (!cleanedQuestion) return;
 
     Keyboard.dismiss();
+    resetStudentAnnotations();
     shouldAutoPlayRef.current = false;
     setIsPlaying(false);
     advancedFromStepRef.current = 0;
@@ -1656,12 +1742,17 @@ function TutorWorkspace() {
   const handleAskQuestion = async (
     questionOverride?: string,
     baseResultOverride?: ExplainSlideWithAudioResponse | null,
-    targetPageOverride?: number
+    targetPageOverride?: number,
+    annotationFocusOverride?: StudentAnnotationFocusPayload | null
   ) => {
     const activeResult = baseResultOverride ?? result;
     if (!activeResult || askLoading) return;
     const cleanedQuestion = (questionOverride ?? chatInput).trim();
     if (!cleanedQuestion) return;
+    const effectiveAnnotationFocus =
+      annotationFocusOverride !== undefined
+        ? annotationFocusOverride
+        : annotationFocus;
 
     Keyboard.dismiss();
     setAskLoading(true);
@@ -1679,7 +1770,7 @@ function TutorWorkspace() {
     try {
       const existingSteps = activeResult.plan.steps;
       const askFreeSession =
-        !baseResultOverride && isFreeMode && !pdfFile && !activeLectureMeta;
+        isFreeMode && !pdfFile && !activeLectureMeta;
       let qaData: ExplainSlideWithAudioResponse;
 
       if (askFreeSession) {
@@ -1689,6 +1780,9 @@ function TutorWorkspace() {
             question: cleanedQuestion,
             search_sources: freeSearchEnabled,
             history: freeHistoryRef.current,
+            ...(effectiveAnnotationFocus
+              ? { annotation_focus: effectiveAnnotationFocus }
+              : {}),
           },
           REQUEST_TIMEOUT_MS,
           getAuthHeaders()
@@ -1710,6 +1804,9 @@ function TutorWorkspace() {
             question: cleanedQuestion,
             board_mode: boardMode,
             current_plan_context: currentPlanContext,
+            ...(effectiveAnnotationFocus
+              ? { annotation_focus: effectiveAnnotationFocus }
+              : {}),
           },
           REQUEST_TIMEOUT_MS,
           getAuthHeaders()
@@ -1778,6 +1875,7 @@ function TutorWorkspace() {
       };
 
       setChatInput("");
+      resetStudentAnnotations();
       shouldAutoPlayRef.current = true;
       advancedFromStepRef.current = startIndex;
       setIsPlaying(Boolean(newCachedUris[0]));
@@ -1893,6 +1991,7 @@ function TutorWorkspace() {
   };
 
   const handleSelectSession = async (session: BoardSessionSummary) => {
+    resetStudentAnnotations();
     setLibraryModalVisible(false);
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
@@ -2055,6 +2154,7 @@ function TutorWorkspace() {
     const isSwitchingLecture =
       activeLectureMeta?.id !== lecture.id || result?.lecture_id !== lecture.id;
     if (isSwitchingLecture) {
+      resetStudentAnnotations();
       shouldAutoPlayRef.current = false;
       setIsPlaying(false);
       advancedFromStepRef.current = 0;
@@ -2092,6 +2192,7 @@ function TutorWorkspace() {
   ): Promise<ExplainSlideWithAudioResponse | null> => {
     const safePage = Math.max(1, Math.floor(pageNumber));
 
+    resetStudentAnnotations();
     shouldAutoPlayRef.current = false;
     setIsPlaying(false);
     advancedFromStepRef.current = 0;
@@ -2287,6 +2388,7 @@ function TutorWorkspace() {
       );
       setRecentLectures((prev) => prev.filter((item) => item.id !== lectureId));
       if (activeLectureMeta?.id === lectureId) {
+        resetStudentAnnotations();
         setActiveLectureMeta(null);
         setTotalPages(null);
         setSelectedPage(1);
@@ -2313,6 +2415,7 @@ function TutorWorkspace() {
     lecture: LectureSummary,
     cachedPage: CachedPageSummary
   ) => {
+    resetStudentAnnotations();
     setLibraryModalVisible(false);
     setOptionsMenuOpen(false);
     setPageWheelOpen(false);
@@ -2379,6 +2482,7 @@ function TutorWorkspace() {
     const pageNumber = Math.max(1, Math.floor(overridePage ?? selectedPage));
 
     // Pause any playing audio and lock auto-advance before fetching the new slide
+    resetStudentAnnotations();
     shouldAutoPlayRef.current = false;
     setIsPlaying(false);
     advancedFromStepRef.current = 0;
@@ -2514,6 +2618,25 @@ function TutorWorkspace() {
 
     const attached = Boolean(pdfFile || activeLectureMeta);
 
+    // Stage 22: Context-aware annotated follow-up (even with empty text input)
+    if (result && annotationFocus && !pickedImage) {
+      const promptText = trimmed || DEFAULT_ANNOTATION_QUESTION;
+      const sameActiveSlide =
+        !isFreeMode &&
+        result.page_number === selectedPage &&
+        (!activeLectureMeta || result.lecture_id === activeLectureMeta.id);
+
+      if (!attached || sameActiveSlide) {
+        await handleAskQuestion(
+          promptText,
+          attached ? result : undefined,
+          attached ? selectedPage : undefined,
+          annotationFocus
+        );
+        return;
+      }
+    }
+
     if (!attached) {
       if (!trimmed) return;
       if (!result || !isFreeMode) {
@@ -2568,7 +2691,7 @@ function TutorWorkspace() {
       if (needsExplainFirst) {
         const explained = await handleExplain(selectedPage);
         if (explained) {
-          await handleAskQuestion(trimmed, explained, selectedPage);
+          await handleAskQuestion(trimmed, explained, selectedPage, null);
         }
         return;
       }
@@ -2589,7 +2712,7 @@ function TutorWorkspace() {
           selectedPage
         );
         if (explained) {
-          await handleAskQuestion(trimmed, explained, selectedPage);
+          await handleAskQuestion(trimmed, explained, selectedPage, null);
         }
         return;
       }
@@ -2657,13 +2780,29 @@ function TutorWorkspace() {
   );
   const isBoardModeLocked = !hasAttachedPdf;
   const isBusy = loading || askLoading;
+  const hasAttachedAnnotation = Boolean(
+    result && annotationFocus && studentStrokes.length > 0
+  );
+  const annotationPreviewText = useMemo(() => {
+    const firstElement = annotationFocus?.selected_elements?.[0]?.trim();
+    if (firstElement) {
+      return firstElement.length > 48
+        ? `${firstElement.slice(0, 48)}…`
+        : firstElement;
+    }
+    return `منطقة محددة (${studentStrokes.length})`;
+  }, [annotationFocus, studentStrokes.length]);
   const canSend =
     !isBusy &&
-    (hasAttachedPdf || Boolean(pickedImage) || chatInput.trim().length > 0);
+    (hasAttachedPdf ||
+      Boolean(pickedImage) ||
+      Boolean(result && annotationFocus) ||
+      chatInput.trim().length > 0);
 
   const topHudInset = insets.top + 90;
   const activeBottomStackHeight =
     72 + // Unified chat dock
+    (hasAttachedAnnotation ? 38 : 0) + // Stage 22 Attached highlight focus chip
     (pickedImage ? 54 : 0) + // Staged Vision OCR photo preview chip
     (hasAttachedPdf ? 42 : 0) + // Dynamic PDF filename + P. X / N chip row
     (result && currentStep ? 48 : 0) + // Slim light playback strip
@@ -2672,6 +2811,306 @@ function TutorWorkspace() {
     insets.bottom + 140,
     insets.bottom + activeBottomStackHeight
   );
+  const annotationToolbarBottomOffset = Math.max(
+    bottomHudInset - 4,
+    insets.bottom + activeBottomStackHeight + 10
+  );
+
+  // Stage 23: Build concise structured board summary (<= 3000 chars) for /api/quiz
+  const buildBoardSummaryForQuiz = (): string => {
+    if (!result?.plan?.steps?.length) return "";
+    const MAX_SUMMARY_CHARS = 3000;
+    const lines: string[] = [];
+    const title = result.plan.title?.trim();
+    if (title) {
+      lines.push(`Topic: ${title}`);
+    }
+
+    for (const step of result.plan.steps) {
+      const stepParts: string[] = [];
+      const speech = step.speech_ar?.trim();
+      if (speech) {
+        stepParts.push(speech.slice(0, 260));
+      }
+
+      if (Array.isArray(step.actions)) {
+        for (const action of step.actions) {
+          if (!action) continue;
+          switch (action.type) {
+            case "wb_heading":
+            case "wb_equation":
+            case "wb_highlight":
+            case "wb_bullet":
+            case "wb_text":
+            case "wb_note":
+            case "wb_flow_card": {
+              const textVal = action.text?.trim();
+              if (textVal) {
+                stepParts.push(`[${action.type}] ${textVal.slice(0, 220)}`);
+              }
+              break;
+            }
+            case "wb_code": {
+              const codeVal = (action.code ?? action.text ?? "").trim();
+              if (codeVal) {
+                const langTag = action.code_lang ? `(${action.code_lang}) ` : "";
+                stepParts.push(`[wb_code] ${langTag}${codeVal.slice(0, 220)}`);
+              }
+              break;
+            }
+            case "wb_table": {
+              const headers = Array.isArray(action.headers)
+                ? action.headers
+                    .map((h) => String(h ?? "").trim())
+                    .filter(Boolean)
+                : [];
+              const rows = Array.isArray(action.rows)
+                ? action.rows
+                    .slice(0, 5)
+                    .map((row) =>
+                      Array.isArray(row)
+                        ? row.map((c) => String(c ?? "").trim()).join(" | ")
+                        : ""
+                    )
+                    .filter(Boolean)
+                : [];
+              const tableSummary = [
+                headers.length > 0 ? `Headers: ${headers.join(" | ")}` : "",
+                rows.length > 0 ? `Rows: ${rows.join(" ; ")}` : "",
+              ]
+                .filter(Boolean)
+                .join(" — ");
+              if (tableSummary) {
+                stepParts.push(`[wb_table] ${tableSummary.slice(0, 260)}`);
+              }
+              break;
+            }
+            case "wb_diagram": {
+              const diagTitle =
+                action.diagram_title?.trim() || action.text?.trim() || "";
+              const nodeLabels = Array.isArray(action.nodes)
+                ? action.nodes
+                    .slice(0, 10)
+                    .map((n) =>
+                      n?.sublabel
+                        ? `${n.label} (${n.sublabel})`
+                        : n?.label ?? ""
+                    )
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                : [];
+              const diagSummary = [
+                diagTitle ? `Title: ${diagTitle}` : "",
+                nodeLabels.length > 0 ? `Nodes: ${nodeLabels.join(", ")}` : "",
+              ]
+                .filter(Boolean)
+                .join(" — ");
+              if (diagSummary) {
+                stepParts.push(`[wb_diagram] ${diagSummary.slice(0, 260)}`);
+              }
+              break;
+            }
+            case "wb_plot": {
+              const plotTitle =
+                action.diagram_title?.trim() || action.text?.trim() || "";
+              const axisLabels = [
+                action.x_label?.trim() ? `X=${action.x_label.trim()}` : "",
+                action.y_label?.trim() ? `Y=${action.y_label.trim()}` : "",
+              ]
+                .filter(Boolean)
+                .join(", ");
+              const curveLabels = Array.isArray(action.curves)
+                ? action.curves
+                    .map((c) => c?.label?.trim() || c?.expr_type || "")
+                    .filter(Boolean)
+                : [];
+              const markerLabels = Array.isArray(action.markers)
+                ? action.markers
+                    .map((m) => m?.label?.trim() || "")
+                    .filter(Boolean)
+                : [];
+              const plotSummary = [
+                plotTitle ? `Title: ${plotTitle}` : "",
+                axisLabels ? `Axes: ${axisLabels}` : "",
+                curveLabels.length > 0
+                  ? `Curves: ${curveLabels.join(", ")}`
+                  : "",
+                markerLabels.length > 0
+                  ? `Markers: ${markerLabels.join(", ")}`
+                  : "",
+              ]
+                .filter(Boolean)
+                .join(" — ");
+              if (plotSummary) {
+                stepParts.push(`[wb_plot] ${plotSummary.slice(0, 260)}`);
+              }
+              break;
+            }
+            default:
+              break;
+          }
+        }
+      }
+
+      if (stepParts.length > 0) {
+        lines.push(`Step ${step.step_id}: ${stepParts.join(" | ")}`);
+      }
+    }
+
+    const joined = lines.join("\n").trim();
+    return joined.length <= MAX_SUMMARY_CHARS
+      ? joined
+      : joined.slice(0, MAX_SUMMARY_CHARS).trimEnd();
+  };
+
+  const handleCloseQuizModal = () => {
+    if (quizLoading) {
+      quizRequestSeqRef.current += 1;
+      setQuizLoading(false);
+    }
+    setQuizModalVisible(false);
+  };
+
+  const handleStartQuiz = async (questionCount: number = 3) => {
+    if (!result || !currentStep || quizLoading || isBusy) return;
+
+    Keyboard.dismiss();
+    setOptionsMenuOpen(false);
+    setPageWheelOpen(false);
+    setImageSourceMenuOpen(false);
+    setAnnotationMode(false);
+
+    // Pause active whiteboard audio cleanly before entering quiz mode
+    shouldAutoPlayRef.current = false;
+    setIsPlaying(false);
+    try {
+      player.pause();
+    } catch {
+      // Ignore if idle
+    }
+
+    const reqSeq = ++quizRequestSeqRef.current;
+    setQuizModalVisible(true);
+    setQuizLoading(true);
+    setQuizError(null);
+    setQuizPlan(null);
+
+    try {
+      const isPdfContext =
+        !isFreeMode && Boolean(pdfFile || activeLectureMeta || result.lecture_id);
+      const payload: GenerateQuizRequest = {
+        mode: isPdfContext ? "pdf_slide" : "free_board",
+        lecture_id: isPdfContext
+          ? (result.lecture_id ?? activeLectureMeta?.id ?? null)
+          : null,
+        page_number: isPdfContext ? (result.page_number ?? selectedPage) : null,
+        board_summary: buildBoardSummaryForQuiz(),
+        question_count: questionCount,
+      };
+
+      const resp = await postJson<GenerateQuizResponse>(
+        `${API_BASE_URL}/api/quiz`,
+        payload,
+        REQUEST_TIMEOUT_MS,
+        getAuthHeaders()
+      );
+      if (reqSeq !== quizRequestSeqRef.current) return;
+
+      if (!resp?.quiz?.questions?.length) {
+        throw new Error(
+          "تعذر توليد أسئلة الاختبار حالياً. حاول مرة أخرى • Server returned an empty quiz."
+        );
+      }
+
+      setQuizPlan(resp.quiz);
+      applyCreditsFromResponse(resp.credits_remaining);
+      if (typeof resp.is_admin === "boolean") {
+        setIsAdmin(resp.is_admin);
+      }
+      if (resp.plan === "pro" || resp.plan === "free") {
+        setUserPlan(resp.plan);
+      }
+    } catch (err) {
+      if (reqSeq !== quizRequestSeqRef.current) return;
+      if (
+        err instanceof ApiRequestError &&
+        (err.code === "AUTH_REQUIRED" || err.code === "INVALID_TOKEN")
+      ) {
+        setQuizModalVisible(false);
+        setQuizError(null);
+        handleApiError(err, err.message);
+        return;
+      }
+      if (
+        err instanceof ApiRequestError &&
+        typeof err.remainingCredits === "number"
+      ) {
+        applyCreditsFromResponse(err.remainingCredits);
+      }
+      setQuizError(
+        err instanceof Error
+          ? err.message
+          : "تعذر إعداد الاختبار حالياً. تحقق من الاتصال وحاول مجدداً • Failed to generate quiz."
+      );
+    } finally {
+      if (reqSeq === quizRequestSeqRef.current) {
+        setQuizLoading(false);
+      }
+    }
+  };
+
+  // STRICT GUARDRAIL #3: Clean audio handoff BEFORE closing QuizModal & asking professor on board
+  const handleExplainQuizQuestionOnBoard = (
+    question: QuizQuestion,
+    selectedIndex: number | null
+  ) => {
+    // 1. FIRST stop/pause any currently playing whiteboard audio so audio never overlaps
+    shouldAutoPlayRef.current = false;
+    setIsPlaying(false);
+    try {
+      player.pause();
+    } catch {
+      // Ignore if idle
+    }
+
+    // 2. Close QuizModal
+    setQuizModalVisible(false);
+
+    // 3. Build targeted Arabic follow-up prompt safely capped under 900 chars
+    const safeQuestion = (question.question ?? "").trim();
+    const correctOption =
+      question.options?.[question.correct_index]?.trim() ?? "";
+    const hasValidSelection =
+      selectedIndex !== null &&
+      selectedIndex >= 0 &&
+      selectedIndex < (question.options?.length ?? 0);
+    const chosenOption = hasValidSelection
+      ? question.options[selectedIndex].trim()
+      : "";
+    const answeredWrong =
+      hasValidSelection && selectedIndex !== question.correct_index;
+
+    const rawPrompt =
+      answeredWrong && chosenOption
+        ? `اشرح لي على السبورة خطوة بخطوة لماذا إجابة هذا السؤال هي "${correctOption}" وليس "${chosenOption}":\nالسؤال: ${safeQuestion}`
+        : correctOption
+          ? `اشرح لي على السبورة بالتفصيل مفهوم هذا السؤال ولماذا الإجابة الصحيحة هي "${correctOption}":\nالسؤال: ${safeQuestion}`
+          : `اشرح لي على السبورة بالتفصيل مفهوم هذا السؤال:\nالسؤال: ${safeQuestion}`;
+
+    const prompt =
+      rawPrompt.length <= 880
+        ? rawPrompt
+        : `${rawPrompt.slice(0, 877).trimEnd()}...`;
+
+    // 4. Trigger live zero-wipe whiteboard explanation via /api/ask or /api/ask-free
+    if (!result) return;
+    void handleAskQuestion(
+      prompt,
+      result,
+      result.page_number ?? selectedPage,
+      null
+    );
+  };
 
   return (
     <View style={styles.root}>
@@ -2702,6 +3141,11 @@ function TutorWorkspace() {
             handwrittenFontsReady={handwrittenFontsReady}
             topInset={topHudInset}
             bottomInset={bottomHudInset}
+            annotationMode={annotationMode}
+            annotationTool={annotationTool}
+            studentStrokes={studentStrokes}
+            onAddStudentStroke={handleAddStudentStroke}
+            onAnnotationContextChange={handleAnnotationContextChange}
           />
         ) : (
           <Pressable
@@ -2912,6 +3356,45 @@ function TutorWorkspace() {
                   🔑 مفتاح API & لَوح برو • BYOK / Pro
                 </Text>
                 <Text style={styles.byokOptionsChevron}>›</Text>
+              </Pressable>
+
+              {/* Stage 23: Interactive "Test Me" Quiz Mode Entry */}
+              <Pressable
+                style={[
+                  styles.quizOptionsRow,
+                  (!result || !currentStep || isBusy || quizLoading) &&
+                    styles.quizOptionsRowDisabled,
+                ]}
+                onPress={() => void handleStartQuiz(3)}
+                disabled={!result || !currentStep || isBusy || quizLoading}
+                accessibilityLabel="Start interactive Test Me quiz"
+              >
+                <View style={styles.quizOptionsTextCol}>
+                  <Text
+                    style={[
+                      styles.quizOptionsLabel,
+                      (!result || !currentStep) &&
+                        styles.quizOptionsLabelDisabled,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    🧠 اختبرني • Test Me
+                  </Text>
+                  {!result && (
+                    <Text style={styles.quizOptionsHint} numberOfLines={1}>
+                      اشرح شريحة أو اسأل سؤالاً أولاً
+                    </Text>
+                  )}
+                </View>
+                <Text
+                  style={[
+                    styles.quizOptionsChevron,
+                    (!result || !currentStep) &&
+                      styles.quizOptionsLabelDisabled,
+                  ]}
+                >
+                  ›
+                </Text>
               </Pressable>
 
               <View style={styles.optionsDivider} />
@@ -3242,6 +3725,31 @@ function TutorWorkspace() {
             </View>
           )}
 
+          {/* 2C-4. Stage 22 Attached Student Annotation / Highlight Focus Chip */}
+          {hasAttachedAnnotation && (
+            <View style={styles.annotationFocusChip}>
+              <View style={styles.annotationFocusBadge}>
+                <Text style={styles.annotationFocusBadgeIcon}>🎯</Text>
+              </View>
+              <Text
+                style={styles.annotationFocusLabel}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+              >
+                {`تحديد مرفق • Highlight attached — ${annotationPreviewText}`}
+              </Text>
+              <Pressable
+                style={styles.annotationFocusClearBtn}
+                onPress={handleClearStudentAnnotations}
+                disabled={isBusy}
+                hitSlop={6}
+                accessibilityLabel="Clear attached highlight"
+              >
+                <Text style={styles.annotationFocusClearText}>×</Text>
+              </Pressable>
+            </View>
+          )}
+
           {/* 2D. Unified Bottom Chat Dock (🌐 + اسأل أي سؤال + 📷 + Circular + + Smart Glowing ↑) */}
           <View style={styles.unifiedChatPill}>
             <Pressable
@@ -3269,7 +3777,9 @@ function TutorWorkspace() {
               placeholder={
                 pickedImage
                   ? "أضف سؤالاً للصورة (اختياري)..."
-                  : "اسأل أي سؤال"
+                  : hasAttachedAnnotation
+                    ? "اسأل عن الجزء المحدد (أو اضغط إرسال)..."
+                    : "اسأل أي سؤال"
               }
               placeholderTextColor="#94A3B8"
               style={styles.unifiedChatInput}
@@ -3318,9 +3828,11 @@ function TutorWorkspace() {
                 accessibilityLabel={
                   pickedImage
                     ? "Explain photo on whiteboard"
-                    : hasAttachedPdf && !chatInput.trim()
-                      ? `Explain page ${selectedPage}`
-                      : "Send question"
+                    : hasAttachedAnnotation && !chatInput.trim()
+                      ? "Explain highlighted region"
+                      : hasAttachedPdf && !chatInput.trim()
+                        ? `Explain page ${selectedPage}`
+                        : "Send question"
                 }
               >
                 {isBusy ? (
@@ -3333,6 +3845,53 @@ function TutorWorkspace() {
           </View>
         </View>
       </KeyboardAvoidingView>
+
+      {/* ================================================================= */}
+      {/* LAYER 2B: Stage 22 Floating Student Pointer & Annotation Toolbar  */}
+      {/* ================================================================= */}
+      {result && currentStep && (
+        <StudentAnnotationToolbar
+          annotationMode={annotationMode}
+          tool={annotationTool}
+          strokeCount={studentStrokes.length}
+          bottomOffset={annotationToolbarBottomOffset}
+          disabled={isBusy}
+          onToggleAnnotationMode={handleToggleAnnotationMode}
+          onSelectTool={setAnnotationTool}
+          onUndo={handleUndoStudentStroke}
+          onClear={handleClearStudentAnnotations}
+          onDone={() => setAnnotationMode(false)}
+        />
+      )}
+
+      {/* ================================================================= */}
+      {/* LAYER 2C: Stage 23 Floating "اختبرني" Quick Quiz Pill             */}
+      {/* ================================================================= */}
+      {result && currentStep && !annotationMode && !isBusy && (
+        <View
+          style={[
+            styles.floatingQuizAnchor,
+            { bottom: annotationToolbarBottomOffset },
+          ]}
+          pointerEvents="box-none"
+        >
+          <Pressable
+            onPress={() => void handleStartQuiz(3)}
+            disabled={quizLoading}
+            accessibilityRole="button"
+            accessibilityLabel="اختبرني في محتوى السبورة • Test Me"
+            hitSlop={4}
+            style={({ pressed }) => [
+              styles.floatingQuizPill,
+              pressed && !quizLoading && styles.floatingQuizPillPressed,
+              quizLoading && styles.dockDisabled,
+            ]}
+          >
+            <Text style={styles.floatingQuizIcon}>🧠</Text>
+            <Text style={styles.floatingQuizLabel}>اختبرني</Text>
+          </Pressable>
+        </View>
+      )}
 
       {/* ================================================================= */}
       {/* LAYER 3: Floating 3D Cylindrical Circular Gear Page Wheel Picker  */}
@@ -3418,6 +3977,20 @@ function TutorWorkspace() {
         onToggleByokEnabled={handleToggleByokEnabled}
         onClearByokKey={handleClearByokKey}
         onRedeemCode={handleRedeemCode}
+      />
+
+      {/* ================================================================= */}
+      {/* LAYER 7: Stage 23 Interactive "Test Me" Quiz Modal                */}
+      {/* ================================================================= */}
+      <QuizModal
+        visible={quizModalVisible}
+        loading={quizLoading}
+        error={quizError}
+        quiz={quizPlan}
+        onClose={handleCloseQuizModal}
+        onRetry={() => void handleStartQuiz(3)}
+        onStartNewQuiz={() => void handleStartQuiz(3)}
+        onExplainOnWhiteboard={handleExplainQuizQuestionOnBoard}
       />
     </View>
   );
@@ -3573,6 +4146,51 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: "700",
     color: "#64748B",
+    marginTop: -1,
+    includeFontPadding: false,
+  },
+  quizOptionsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    backgroundColor: "#EFF6FF",
+    borderWidth: 1,
+    borderColor: "#BFDBFE",
+    borderRadius: 11,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  quizOptionsRowDisabled: {
+    backgroundColor: "#F8FAFC",
+    borderColor: "#E2E8F0",
+    opacity: 0.65,
+  },
+  quizOptionsTextCol: {
+    flex: 1,
+    gap: 2,
+  },
+  quizOptionsLabel: {
+    fontSize: 12.5,
+    lineHeight: 19,
+    fontWeight: "800",
+    color: "#1D4ED8",
+    includeFontPadding: false,
+  },
+  quizOptionsLabelDisabled: {
+    color: "#64748B",
+  },
+  quizOptionsHint: {
+    fontSize: 10.5,
+    lineHeight: 16,
+    fontWeight: "600",
+    color: "#64748B",
+    includeFontPadding: false,
+  },
+  quizOptionsChevron: {
+    fontSize: 18,
+    fontWeight: "700",
+    color: "#2563EB",
     marginTop: -1,
     includeFontPadding: false,
   },
@@ -4268,6 +4886,104 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     color: "#2563EB",
     marginTop: -1,
+    includeFontPadding: false,
+  },
+
+  // Stage 22 Attached Student Annotation / Highlight Focus Chip
+  annotationFocusChip: {
+    width: "100%",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "rgba(255, 251, 235, 0.97)",
+    borderWidth: 1,
+    borderColor: "#FCD34D",
+    borderRadius: 999,
+    paddingLeft: 7,
+    paddingRight: 7,
+    paddingVertical: 5,
+    shadowColor: "#0F172A",
+    shadowOpacity: 0.08,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 3,
+  },
+  annotationFocusBadge: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: "#EFF6FF",
+    borderWidth: 1,
+    borderColor: "#BFDBFE",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  annotationFocusBadgeIcon: {
+    fontSize: 12.5,
+    includeFontPadding: false,
+  },
+  annotationFocusLabel: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#1E3A8A",
+    textAlign: "right",
+    includeFontPadding: false,
+  },
+  annotationFocusClearBtn: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: "#FEF3C7",
+    borderWidth: 1,
+    borderColor: "#FDE68A",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  annotationFocusClearText: {
+    fontSize: 15,
+    fontWeight: "800",
+    color: "#B45309",
+    marginTop: -1,
+    includeFontPadding: false,
+  },
+
+  // Stage 23 Floating "اختبرني" Quick Quiz Pill (Bottom-Left)
+  floatingQuizAnchor: {
+    position: "absolute",
+    left: 14,
+    zIndex: 34,
+  },
+  floatingQuizPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#FAF8F5",
+    borderRadius: 999,
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: "#BFDBFE",
+    gap: 5,
+    shadowColor: "#1D4ED8",
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.14,
+    shadowRadius: 8,
+    elevation: 6,
+  },
+  floatingQuizPillPressed: {
+    opacity: 0.84,
+    transform: [{ scale: 0.96 }],
+  },
+  floatingQuizIcon: {
+    fontSize: 14,
+    lineHeight: 18,
+    includeFontPadding: false,
+  },
+  floatingQuizLabel: {
+    fontSize: 13,
+    lineHeight: 19,
+    fontWeight: "800",
+    color: "#1D4ED8",
     includeFontPadding: false,
   },
 });

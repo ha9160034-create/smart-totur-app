@@ -149,3 +149,36 @@ export interface ExplainSlideResponse {
   total_pages: number;
 }
 
+export type QuizDifficulty = "easy" | "medium" | "hard";
+
+export interface QuizQuestion {
+  id: number;
+  question: string;
+  options: string[];
+  correct_index: number;
+  explanation: string;
+  difficulty: QuizDifficulty;
+}
+
+export interface QuizPlan {
+  topic_title: string;
+  questions: QuizQuestion[];
+}
+
+export interface GenerateQuizRequest {
+  mode: "pdf_slide" | "free_board";
+  lecture_id?: string | null;
+  page_number?: number | null;
+  board_summary?: string | null;
+  question_count?: number;
+}
+
+export interface GenerateQuizResponse {
+  quiz: QuizPlan;
+  credits_remaining?: number | null;
+  plan?: "free" | "pro" | null;
+  is_admin?: boolean;
+  byok_active?: boolean;
+}
+
+

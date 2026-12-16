@@ -30,6 +30,7 @@ import db
 from prompts import (
     build_free_tutor_system_prompt,
     build_qa_system_prompt,
+    build_quiz_system_prompt,
     build_tutor_system_prompt,
     build_vision_ocr_system_prompt,
 )
@@ -41,7 +42,10 @@ from schema import (
     ExplainCloudLectureRequest,
     ExplainSlideResponse,
     FreeAskRequest,
+    GenerateQuizRequest,
+    GenerateQuizResponse,
     LecturePlan,
+    QuizPlan,
     RedeemCodeRequest,
     RedeemCodeResponse,
     SaveBoardSessionRequest,
@@ -700,6 +704,22 @@ def _sanitize_plan(
                                     mk.label = _sanitize_math_text(mk.label)
 
     return plan
+
+
+def _sanitize_quiz_plan(quiz: QuizPlan) -> QuizPlan:
+    """Repair JSON-corrupted LaTeX/math symbols across topic_title, questions, options, and explanations."""
+    if quiz.topic_title:
+        quiz.topic_title = _sanitize_math_text(quiz.topic_title) or quiz.topic_title
+
+    for q in quiz.questions:
+        if q.question:
+            q.question = _sanitize_math_text(q.question) or q.question
+        if q.options:
+            q.options = [(_sanitize_math_text(opt) or opt) for opt in q.options]
+        if q.explanation:
+            q.explanation = _sanitize_math_text(q.explanation) or q.explanation
+
+    return quiz
 
 
 # ---------------------------------------------------------------------------
@@ -2782,6 +2802,280 @@ async def _generate_plan_with_fallback(
     return plan, used_model
 
 
+async def _generate_quiz_with_fallback(
+    image_bytes: Optional[bytes],
+    system_prompt: str,
+    user_instruction: str,
+    model_chain: list[str],
+    image_mime_type: str = "image/jpeg",
+    genai_client: Optional[genai.Client] = None,
+    is_byok: bool = False,
+) -> tuple[QuizPlan, str]:
+    """
+    Call official google-genai SDK asynchronously across model_chain with transient 503/429
+    retries, QuizPlan schema-validation retries, and full Stage 21 BYOK error handling.
+    """
+    active_client = genai_client or _genai_client
+    if active_client is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server misconfiguration: GEMINI_API_KEY is missing.",
+        )
+
+    quiz: Optional[QuizPlan] = None
+    used_model: Optional[str] = None
+    last_api_error: Optional[genai_errors.APIError] = None
+    last_validation_error: Optional[Exception] = None
+    last_error_code: Optional[int] = None
+    last_failed_model: str = model_chain[0] if model_chain else FAST_TUTOR_MODEL
+    max_attempts_per_model = 2
+
+    contents: list[object] = []
+    if image_bytes:
+        contents.append(
+            genai_types.Part.from_bytes(
+                data=image_bytes,
+                mime_type=image_mime_type,
+            )
+        )
+    contents.append(user_instruction)
+
+    for model_idx, candidate_model in enumerate(model_chain):
+        has_next_model = model_idx < len(model_chain) - 1
+        config_kwargs: dict[str, object] = {
+            "system_instruction": system_prompt,
+            "response_mime_type": "application/json",
+            "response_schema": QuizPlan,
+            "temperature": 0.35,
+            "max_output_tokens": 4096,
+        }
+        if candidate_model == "gemini-3.5-flash-lite":
+            config_kwargs["thinking_config"] = genai_types.ThinkingConfig(
+                thinking_level=genai_types.ThinkingLevel.MINIMAL
+            )
+        gen_config = genai_types.GenerateContentConfig(**config_kwargs)
+
+        for attempt in range(1, max_attempts_per_model + 1):
+            try:
+                response = await active_client.aio.models.generate_content(
+                    model=candidate_model,
+                    contents=contents,
+                    config=gen_config,
+                )
+
+                if isinstance(response.parsed, QuizPlan):
+                    quiz = response.parsed
+                elif response.text:
+                    quiz = QuizPlan.model_validate_json(response.text)
+                else:
+                    raise ValueError("Model returned an empty quiz response payload.")
+
+                used_model = candidate_model
+                break
+            except (ValidationError, ValueError) as exc:
+                last_validation_error = exc
+                last_failed_model = candidate_model
+                logger.warning(
+                    "Structured output failed QuizPlan validation on model=%s (attempt %d/%d): %s",
+                    candidate_model,
+                    attempt,
+                    max_attempts_per_model,
+                    str(exc)[:300],
+                )
+                if attempt < max_attempts_per_model:
+                    await asyncio.sleep(0.5)
+                    continue
+                if has_next_model:
+                    logger.warning(
+                        "Model '%s' failed QuizPlan schema validation after %d attempts; falling back to '%s'.",
+                        candidate_model,
+                        max_attempts_per_model,
+                        model_chain[model_idx + 1],
+                    )
+                break
+            except genai_errors.APIError as exc:
+                code = getattr(exc, "code", None)
+                err_str = str(exc)
+                err_lower = err_str.lower()
+                is_transient = (
+                    code in (503, 429)
+                    or "503" in err_str
+                    or "429" in err_str
+                )
+                last_api_error = exc
+                last_error_code = (
+                    code
+                    if isinstance(code, int)
+                    else (503 if "503" in err_str else (429 if "429" in err_str else None))
+                )
+                last_failed_model = candidate_model
+
+                if is_byok and (
+                    code in (400, 401, 403)
+                    or "api key" in err_lower
+                    or "api_key_invalid" in err_lower
+                    or "permission" in err_lower
+                ):
+                    logger.warning(
+                        "BYOK Gemini key rejected during quiz generation (code=%s) on model=%s",
+                        code,
+                        candidate_model,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "code": "INVALID_USER_API_KEY",
+                            "detail": (
+                                "مفتاح Gemini API الشخصي غير صالح أو لا يملك الصلاحيات المطلوبة. "
+                                "تحقق من المفتاح في إعدادات BYOK. • "
+                                "Your personal Gemini API key is invalid or lacks permissions."
+                            ),
+                        },
+                    ) from exc
+
+                if code in (401, 403):
+                    logger.error(
+                        "Gemini auth error during quiz generation (%s) on model=%s: %s",
+                        code,
+                        candidate_model,
+                        exc,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Gemini API authentication failed. Verify GEMINI_API_KEY permissions.",
+                    ) from exc
+
+                if is_transient:
+                    if attempt < max_attempts_per_model:
+                        wait_sec = 1.5 * attempt
+                        logger.warning(
+                            "Gemini transient error during quiz generation (%s) on model=%s; retrying in %.1fs (attempt %d/%d)...",
+                            last_error_code,
+                            candidate_model,
+                            wait_sec,
+                            attempt,
+                            max_attempts_per_model,
+                        )
+                        await asyncio.sleep(wait_sec)
+                        continue
+
+                    if has_next_model:
+                        logger.warning(
+                            "Model '%s' exhausted %d quiz attempts (%s); falling back to '%s'.",
+                            candidate_model,
+                            max_attempts_per_model,
+                            last_error_code,
+                            model_chain[model_idx + 1],
+                        )
+                        break
+
+                if code == 404 and has_next_model:
+                    logger.warning(
+                        "Model '%s' not found (404) during quiz generation; falling back to '%s'.",
+                        candidate_model,
+                        model_chain[model_idx + 1],
+                    )
+                    break
+
+                if is_byok:
+                    logger.error(
+                        "BYOK Gemini API error during quiz generation (%s) on model=%s (%s)",
+                        code,
+                        candidate_model,
+                        type(exc).__name__,
+                    )
+                else:
+                    logger.error(
+                        "Gemini API error during quiz generation (%s) on model=%s: %s",
+                        code,
+                        candidate_model,
+                        exc,
+                    )
+                break
+            except Exception as exc:
+                if is_byok:
+                    logger.error(
+                        "Unexpected error while calling BYOK Gemini API for quiz on model=%s (%s)",
+                        candidate_model,
+                        type(exc).__name__,
+                    )
+                else:
+                    logger.exception(
+                        "Unexpected error while calling Gemini API for quiz on model=%s",
+                        candidate_model,
+                    )
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Unexpected error communicating with the AI model.",
+                ) from exc
+
+        if quiz is not None:
+            break
+
+    if quiz is None or used_model is None:
+        if last_validation_error is not None and last_api_error is None:
+            logger.error(
+                "All models failed QuizPlan schema validation (%s) | last_model=%s | error=%s",
+                " -> ".join(model_chain),
+                last_failed_model,
+                last_validation_error,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="AI response failed QuizPlan schema validation across all configured models.",
+            ) from last_validation_error
+
+        if is_byok:
+            logger.error(
+                "All BYOK models in quiz fallback chain failed (%s) | last_model=%s | last_code=%s | err_type=%s",
+                " -> ".join(model_chain),
+                last_failed_model,
+                last_error_code,
+                type(last_api_error).__name__,
+            )
+        else:
+            logger.error(
+                "All models in quiz fallback chain failed (%s) | last_model=%s | last_code=%s | error=%s",
+                " -> ".join(model_chain),
+                last_failed_model,
+                last_error_code,
+                last_api_error,
+            )
+        if last_error_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Configured Gemini model '{last_failed_model}' was not found.",
+            ) from last_api_error
+        if last_error_code == 429:
+            if is_byok:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail={
+                        "code": "USER_API_KEY_QUOTA",
+                        "detail": (
+                            "مفتاح Gemini API الشخصي وصل إلى حد الاستخدام المؤقت في Google AI Studio. "
+                            "جرّب لاحقاً أو أوقف وضع BYOK. • "
+                            "Your personal Gemini API key hit its Google AI Studio quota."
+                        ),
+                    },
+                ) from last_api_error
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Gemini API rate limit or quota exceeded across all configured models. Please retry shortly.",
+            ) from last_api_error
+        if last_error_code == 503:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Google Gemini servers are currently experiencing high global demand across all fallback models. Please retry in a few moments.",
+            ) from last_api_error
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Upstream Gemini API error (status={last_error_code}).",
+        ) from last_api_error
+
+    return quiz, used_model
+
+
 def _summarize_cached_plan(plan_json: Any) -> Optional[str]:
     """Extract a concise, safe text summary from a cached LecturePlan dict for page N-1 continuity."""
     if not isinstance(plan_json, dict):
@@ -3849,3 +4143,172 @@ async def delete_board_session_route(
         )
 
     return {"deleted": True, "session_id": session_id}
+
+
+# ---------------------------------------------------------------------------
+# Stage 23: Interactive "Test Me" Quiz Mode Route
+# ---------------------------------------------------------------------------
+@app.post(
+    "/api/quiz",
+    response_model=GenerateQuizResponse,
+    summary="Interactive Test Me Quiz Mode: generate 3-5 exam-style MCQs from active slide or whiteboard",
+)
+async def generate_quiz(
+    payload: GenerateQuizRequest,
+    auth: AuthContext = Depends(resolve_auth_context),
+) -> GenerateQuizResponse:
+    # 1. STRICT GUARDRAIL #1: Strict tenant isolation whenever lecture_id is supplied
+    lecture_row: Optional[dict[str, Any]] = None
+    cached_plan_summary: Optional[str] = None
+    image_bytes: Optional[bytes] = None
+
+    if payload.lecture_id is not None:
+        if not _is_valid_uuid(payload.lecture_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid lecture_id format.",
+            )
+        if not auth.is_authenticated or not auth.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Lecture not found.",
+            )
+        if not db.is_configured():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Lecture '{payload.lecture_id}' not found.",
+            )
+
+        lecture_row = await db.get_lecture_by_id(payload.lecture_id, auth.user_id)
+        if lecture_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Lecture '{payload.lecture_id}' not found.",
+            )
+
+        if payload.page_number is not None:
+            found_page = await db.get_cached_page_by_lecture_id(
+                lecture_id=payload.lecture_id,
+                page_number=payload.page_number,
+                user_id=auth.user_id,
+            )
+            if found_page is not None:
+                _, cached_row = found_page
+                cached_plan_summary = _summarize_cached_plan(cached_row.get("plan_json"))
+                raw_img = str(cached_row.get("page_image_base64") or "")
+                if raw_img:
+                    raw_b64 = raw_img.split("base64,", 1)[1] if "base64," in raw_img else raw_img
+                    try:
+                        image_bytes = base64.b64decode(raw_b64)
+                    except Exception as exc:
+                        logger.warning("Failed to decode cached slide image for /api/quiz: %s", exc)
+
+    board_summary = payload.board_summary
+
+    # 2. Ensure we have actual slide or whiteboard context BEFORE deducting credits
+    if not cached_plan_summary and image_bytes is None and not board_summary:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide slide context or a whiteboard summary before generating a quiz.",
+        )
+
+    active_genai_client, is_byok = _resolve_genai_client(auth)
+
+    # 3. Deduct 1 credit atomically (0 for Admin / BYOK / active Pro) with refund on upstream error
+    remaining_credits, deducted = await _consume_credits_or_raise(
+        auth, cost=CREDIT_COST_TEXT
+    )
+
+    try:
+        rag_context: Optional[str] = None
+        if lecture_row is not None and payload.lecture_id is not None:
+            rag_query = (
+                cached_plan_summary
+                or board_summary
+                or str(lecture_row.get("title") or "").strip()
+            )
+            if rag_query:
+                rag_context = await _retrieve_rag_context(
+                    lecture_id=payload.lecture_id,
+                    exclude_page_number=0,
+                    query_source_text=rag_query,
+                    match_count=3,
+                    genai_client=active_genai_client,
+                    is_byok=is_byok,
+                )
+
+        context_sections: list[str] = [f"Study mode: {payload.mode}"]
+        if lecture_row is not None:
+            lec_title = str(lecture_row.get("title") or "").strip()
+            if lec_title:
+                context_sections.append(f"Lecture title: {lec_title}")
+        if payload.page_number is not None:
+            context_sections.append(f"Active slide page: {payload.page_number}")
+        if cached_plan_summary:
+            context_sections.append(f"Cached Slide Explanation:\n{cached_plan_summary}")
+        if board_summary:
+            context_sections.append(f"Active Whiteboard / Study Summary:\n{board_summary}")
+        if rag_context:
+            context_sections.append(f"Related Lecture Excerpts (Full-Document RAG):\n{rag_context}")
+
+        context_block = "\n\n".join(context_sections)
+        image_hint = (
+            "An image of the active lecture slide is attached—inspect every diagram, equation, label, and table on it carefully. "
+            if image_bytes is not None
+            else ""
+        )
+        user_instruction = (
+            f"{image_hint}"
+            f"Generate EXACTLY {payload.question_count} sharp, conceptual exam-style multiple-choice questions "
+            f"strictly grounded in the study material below. Use natural White Saudi Educational Arabic while keeping "
+            f"scientific/medical/programming terms in English, clean Unicode math symbols (× ÷ ± ≠ ≤ ≥ ≈ √ → ² ³) "
+            f"with ZERO raw LaTeX backslashes, strictly 4 plausible non-filler options per question, accurate 0-based "
+            f"`correct_index`, varied `difficulty` (easy/medium/hard), and crisp 1-2 sentence explanations.\n\n"
+            f"--- STUDY CONTEXT ---\n{context_block}"
+        )
+
+        model_chain = _build_model_fallback_chain(use_deep_model=False)
+        system_prompt = build_quiz_system_prompt(question_count=payload.question_count)
+
+        logger.info(
+            "Generating quiz | auth=%s | mode=%s | lecture=%s | page=%s | count=%d | has_img=%s | has_rag=%s | rem_credits=%d",
+            auth.user_id or auth.guest_id,
+            payload.mode,
+            payload.lecture_id,
+            payload.page_number,
+            payload.question_count,
+            image_bytes is not None,
+            bool(rag_context),
+            remaining_credits,
+        )
+
+        quiz, used_model = await _generate_quiz_with_fallback(
+            image_bytes=image_bytes,
+            system_prompt=system_prompt,
+            user_instruction=user_instruction,
+            model_chain=model_chain,
+            genai_client=active_genai_client,
+            is_byok=is_byok,
+        )
+    except Exception:
+        await _refund_credits_safe(auth, deducted)
+        raise
+
+    sanitized_quiz = _sanitize_quiz_plan(quiz)
+
+    logger.info(
+        "Completed quiz | used_model=%s | mode=%s | lecture=%s | questions=%d | rem_credits=%d",
+        used_model,
+        payload.mode,
+        payload.lecture_id,
+        len(sanitized_quiz.questions),
+        remaining_credits,
+    )
+
+    return GenerateQuizResponse(
+        quiz=sanitized_quiz,
+        credits_remaining=remaining_credits,
+        plan=auth.plan,
+        is_admin=auth.is_admin,
+        byok_active=auth.byok_active,
+    )

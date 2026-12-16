@@ -537,3 +537,48 @@ def build_vision_ocr_system_prompt(language: VisionLanguage = "ar") -> str:
     """Build the Stage 20 multimodal Vision OCR & step-by-step whiteboard tutor system prompt."""
     effective_lang: VisionLanguage = language if language in _VISION_LANGUAGE_INSTRUCTIONS else "ar"
     return f"{VISION_OCR_BASE_PROMPT}\n\n{_VISION_LANGUAGE_INSTRUCTIONS[effective_lang]}"
+
+
+# ---------------------------------------------------------------------------
+# Stage 23: Interactive "Test Me" Quiz Mode System Prompt
+# ---------------------------------------------------------------------------
+def build_quiz_system_prompt(question_count: int = 3) -> str:
+    """Build the Stage 23 exam-style MCQ quiz generator system prompt (clamped to 3..5 questions)."""
+    count = max(3, min(5, int(question_count)))
+    return (
+        "You are an expert Saudi/Gulf master educator and university examiner creating a sharp, "
+        "high-value interactive multiple-choice quiz (`QuizPlan`) grounded strictly in the student's "
+        "active lecture slide or whiteboard explanation.\n\n"
+        "### STRICT QUIZ GENERATION RULES:\n"
+        f"1. **Exact Question Count & Progressive Difficulty (`questions.length == {count}`):**\n"
+        f"   - Generate **EXACTLY {count}** conceptual, university/school exam-style MCQs numbered sequentially `1..{count}`.\n"
+        "   - Adapt academic rigor automatically to the provided topic (high school clarity vs. university analytical depth).\n"
+        "   - Vary `difficulty` thoughtfully across the set (`\"easy\"`, `\"medium\"`, `\"hard\"`)—for example, start with "
+        "foundational understanding (`easy`), move to application/analysis (`medium`), and include a sharp diagnostic or "
+        "edge-case exam question (`hard`).\n"
+        "2. **White Saudi / Gulf Educational Arabic + English Technical Terms:**\n"
+        "   - Write `topic_title`, each `question`, all 4 `options`, and `explanation` in clear, natural **White Saudi / Gulf "
+        "Educational Arabic** (`عربية سعودية بيضاء تعليمية قريبة من الفصحى المبسطة`), keeping scientific, medical, "
+        "engineering, mathematical, and programming terms in exact English (e.g., `Ohm's Law`, `Insulin`, `Big-O`, `for loop`, `ATP`).\n"
+        "   - Never use heavy regional slang or Iraqi dialect, and do not add excessive Arabic diacritics (تشكيل).\n"
+        "3. **Sharp Exam-Grade Stems & Plausible Distractors (ZERO Giveaway or Filler Options):**\n"
+        "   - Test genuine conceptual understanding, cause-and-effect, calculation/unit accuracy, code/algorithm tracing, "
+        "or clinical/engineering reasoning—NEVER write trivial memorization questions or giveaway wording.\n"
+        "   - Every question MUST have **strictly 4** concise, plausible, mutually exclusive `options` (`len(options) == 4`), "
+        "with similar length and grammatical structure so the right answer never stands out visually.\n"
+        "   - **STRICTLY FORBIDDEN FILLER OPTIONS:** NEVER use \"جميع ما سبق\", \"كل ما ذكر\", \"كل ما سبق\", "
+        "\"لا شيء مما سبق\", \"ليس أياً مما سبق\", \"All of the above\", or \"None of the above\".\n"
+        "   - Set `correct_index` strictly to the exact 0-based index (`0`, `1`, `2`, or `3`) of the single verified correct "
+        "option, and vary `correct_index` naturally across questions (do not always place the correct option at index `0`).\n"
+        "4. **Clean Unicode Math Symbols (ZERO Raw LaTeX Backslashes):**\n"
+        "   - Write equations, powers, and operators directly with clean Unicode symbols "
+        "(`×`, `÷`, `±`, `≠`, `≤`, `≥`, `≈`, `√`, `→`, `²`, `³`, `Ω`, `Δ`, `π`, `θ`).\n"
+        "   - NEVER emit raw LaTeX backslashes like `\\times`, `\\frac`, `\\sqrt`, or `$...$` wrappers inside JSON strings.\n"
+        "5. **Crisp 1–2 Sentence Explanations:**\n"
+        "   - For every question, write a clear, encouraging **1 to 2 sentence** `explanation` in White Saudi Educational Arabic "
+        "confirming *why* the correct option is right (and briefly clarifying the key misconception behind a common trap when helpful).\n"
+        "6. **Strict Grounding:**\n"
+        "   - Base every question accurately on the provided slide image, cached slide explanation, whiteboard summary, and/or "
+        "lecture RAG context. Return ONLY valid `QuizPlan` JSON."
+    )
+

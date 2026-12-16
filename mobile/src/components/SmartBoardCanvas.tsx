@@ -32,6 +32,7 @@ import {
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   Easing,
+  runOnJS,
   SharedValue,
   useAnimatedStyle,
   useDerivedValue,
@@ -77,6 +78,16 @@ import {
   hashSeed,
   makeEmptySkiaPath,
 } from "../utils/roughSkia";
+import {
+  buildAnnotationFocusContext,
+  getStrokePreset,
+  screenToWorldPoint,
+  StudentAnnotationCanvasOverlay,
+  type HitTestableBlock,
+  type StudentAnnotationFocusPayload,
+  type StudentAnnotationTool,
+  type StudentStroke,
+} from "./StudentAnnotationLayer";
 
 // ---------------------------------------------------------------------------
 // Public Types
@@ -124,6 +135,16 @@ export interface SmartBoardCanvasProps {
   topInset?: number;
   /** Safe bottom padding so cards & Reset View button stay clear of the floating dark dock */
   bottomInset?: number;
+  /** Stage 22: Enables single-finger freehand student annotation drawing over the board/slide */
+  annotationMode?: boolean;
+  /** Stage 22: Active student annotation drawing tool ("highlighter" | "pen") */
+  annotationTool?: StudentAnnotationTool;
+  /** Stage 22: Committed student annotation strokes in world coordinates */
+  studentStrokes?: StudentStroke[];
+  /** Stage 22: Callback invoked when the student finishes a freehand annotation stroke */
+  onAddStudentStroke?: (stroke: StudentStroke) => void;
+  /** Stage 22: Emits extracted focus context whenever student annotations or board layout change */
+  onAnnotationContextChange?: (focus: StudentAnnotationFocusPayload | null) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -5761,6 +5782,99 @@ const SlotContentView: React.FC<{
 };
 
 // ---------------------------------------------------------------------------
+// Stage 22: Student Annotation Context Extraction Helpers
+// ---------------------------------------------------------------------------
+const EMPTY_STUDENT_STROKES: StudentStroke[] = [];
+
+function truncateAnnotationSummary(raw: string, maxLen = 240): string {
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function summarizeWbBlock(
+  block: WhiteboardBlock,
+  safeSteps: TeachingStep[]
+): { stepId: number; summary: string } {
+  const primary = block.items[0]?.action;
+  const stepObj = safeSteps[block.createdAtStepIdx];
+  const stepId = stepObj?.step_id ?? block.createdAtStepIdx + 1;
+  if (!primary) {
+    return { stepId, summary: `[Step ${stepId} • ${block.slot}]` };
+  }
+
+  let detail = "";
+  if (primary.type === "wb_bullet") {
+    detail = block.items
+      .map((it) => normalizeBlockText(it.action.text))
+      .filter(Boolean)
+      .join(" | ");
+  } else if (primary.type === "wb_code") {
+    const langPrefix = primary.code_lang ? `(${primary.code_lang}) ` : "";
+    const codeText = normalizeCodeText(primary.code ?? primary.text).replace(
+      /\s*\n\s*/g,
+      " ; "
+    );
+    detail = `${langPrefix}${codeText}`;
+  } else if (primary.type === "wb_diagram") {
+    const title = normalizeBlockText(primary.diagram_title ?? primary.text);
+    const nodeLabels = Array.isArray(primary.nodes)
+      ? primary.nodes
+          .map((n) => normalizeBlockText(n.label))
+          .filter(Boolean)
+          .slice(0, 8)
+      : [];
+    const nodesPart =
+      nodeLabels.length > 0 ? `Nodes: ${nodeLabels.join(", ")}` : "";
+    detail = [title, nodesPart].filter(Boolean).join(" — ");
+  } else if (primary.type === "wb_table") {
+    const headers = Array.isArray(primary.headers)
+      ? primary.headers.map((h) => normalizeBlockText(h)).filter(Boolean)
+      : [];
+    const title = normalizeBlockText(primary.text);
+    const firstRow =
+      Array.isArray(primary.rows) && Array.isArray(primary.rows[0])
+        ? primary.rows[0]
+            .map((c) => normalizeBlockText(c))
+            .filter(Boolean)
+            .join(" / ")
+        : "";
+    const headerPart =
+      headers.length > 0 ? `Columns: ${headers.join(" | ")}` : "";
+    detail = [title, headerPart, firstRow].filter(Boolean).join(" — ");
+  } else if (primary.type === "wb_plot") {
+    const title = normalizeBlockText(primary.diagram_title ?? primary.text);
+    const axes = [primary.x_label, primary.y_label]
+      .map((v) => normalizeBlockText(v))
+      .filter(Boolean)
+      .join(" vs ");
+    const curveLabels = Array.isArray(primary.curves)
+      ? primary.curves
+          .map((c) => normalizeBlockText(c.label))
+          .filter(Boolean)
+          .slice(0, 4)
+      : [];
+    detail = [
+      title,
+      axes ? `Axes: ${axes}` : "",
+      curveLabels.length > 0 ? `Curves: ${curveLabels.join(", ")}` : "",
+    ]
+      .filter(Boolean)
+      .join(" — ");
+  } else {
+    detail = normalizeBlockText(primary.text);
+  }
+
+  const full = detail
+    ? `[Step ${stepId} • ${primary.type}]: ${detail}`
+    : `[Step ${stepId} • ${primary.type} • ${block.slot}]`;
+  return {
+    stepId,
+    summary: truncateAnnotationSummary(full, 240),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Main Component: SmartBoardCanvas (Live Progressive Infinite Paper Canvas)
 // ---------------------------------------------------------------------------
 export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
@@ -5777,6 +5891,11 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
   handwrittenFontsReady = false,
   topInset = 76,
   bottomInset = 112,
+  annotationMode = false,
+  annotationTool = "highlighter",
+  studentStrokes = EMPTY_STUDENT_STROKES,
+  onAddStudentStroke,
+  onAnnotationContextChange,
 }) => {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
@@ -5909,9 +6028,165 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
   // Live RN text & code typewriter curve with leading edge: starts immediately (2% -> 86%)
   const textProgress = clamp01((clampedProgress - 0.02) / 0.84);
 
+  // Stage 22: Freehand Student Pointer & Annotation drawing state (60fps ref + state)
+  const [activeStroke, setActiveStroke] = useState<StudentStroke | null>(null);
+  const activeStrokeRef = useRef<StudentStroke | null>(null);
+  const strokeCounterRef = useRef(0);
+  const annotationToolRef = useRef<StudentAnnotationTool>(annotationTool);
+  annotationToolRef.current = annotationTool;
+  const viewportSizeRef = useRef({ width: viewportWidth, height: viewportHeight });
+  viewportSizeRef.current = { width: viewportWidth, height: viewportHeight };
+  const onAddStudentStrokeRef = useRef(onAddStudentStroke);
+  onAddStudentStrokeRef.current = onAddStudentStroke;
+
+  useEffect(() => {
+    if (!annotationMode && activeStrokeRef.current) {
+      activeStrokeRef.current = null;
+      setActiveStroke(null);
+    }
+  }, [annotationMode]);
+
+  const handleDrawStart = useCallback(
+    (sx: number, sy: number, tx: number, ty: number, sc: number) => {
+      const { width, height } = viewportSizeRef.current;
+      if (width <= 0 || height <= 0) return;
+      const pt = screenToWorldPoint(sx, sy, width, height, tx, ty, sc);
+      const tool = annotationToolRef.current ?? "highlighter";
+      const preset = getStrokePreset(tool);
+      strokeCounterRef.current += 1;
+      const nextStroke: StudentStroke = {
+        id: `st-${Date.now()}-${strokeCounterRef.current}`,
+        tool,
+        color: preset.color,
+        strokeWidth: preset.strokeWidth,
+        opacity: preset.opacity,
+        points: [pt],
+      };
+      activeStrokeRef.current = nextStroke;
+      setActiveStroke(nextStroke);
+    },
+    []
+  );
+
+  const handleDrawUpdate = useCallback(
+    (sx: number, sy: number, tx: number, ty: number, sc: number) => {
+      const current = activeStrokeRef.current;
+      if (!current) {
+        handleDrawStart(sx, sy, tx, ty, sc);
+        return;
+      }
+      const { width, height } = viewportSizeRef.current;
+      if (width <= 0 || height <= 0) return;
+      const pt = screenToWorldPoint(sx, sy, width, height, tx, ty, sc);
+      const lastPt = current.points[current.points.length - 1];
+      if (lastPt) {
+        const dx = pt.x - lastPt.x;
+        const dy = pt.y - lastPt.y;
+        if (dx * dx + dy * dy < 2.5 * 2.5) {
+          return;
+        }
+      }
+      const updated: StudentStroke = {
+        ...current,
+        points: [...current.points, pt],
+      };
+      activeStrokeRef.current = updated;
+      setActiveStroke(updated);
+    },
+    [handleDrawStart]
+  );
+
+  const handleDrawEnd = useCallback(() => {
+    const finished = activeStrokeRef.current;
+    if (!finished) return;
+    activeStrokeRef.current = null;
+    setActiveStroke(null);
+    if (finished.points.length > 0) {
+      onAddStudentStrokeRef.current?.(finished);
+    }
+  }, []);
+
+  const handleDrawFinalize = useCallback((success: boolean) => {
+    const finished = activeStrokeRef.current;
+    if (!finished) return;
+    activeStrokeRef.current = null;
+    setActiveStroke(null);
+    if (finished.points.length >= 2 || (success && finished.points.length > 0)) {
+      onAddStudentStrokeRef.current?.(finished);
+    }
+  }, []);
+
+  const handleDrawTap = useCallback(
+    (sx: number, sy: number, tx: number, ty: number, sc: number) => {
+      const { width, height } = viewportSizeRef.current;
+      if (width <= 0 || height <= 0) return;
+      const pt = screenToWorldPoint(sx, sy, width, height, tx, ty, sc);
+      const tool = annotationToolRef.current ?? "highlighter";
+      const preset = getStrokePreset(tool);
+      strokeCounterRef.current += 1;
+      const tapStroke: StudentStroke = {
+        id: `st-${Date.now()}-${strokeCounterRef.current}`,
+        tool,
+        color: preset.color,
+        strokeWidth: preset.strokeWidth,
+        opacity: preset.opacity,
+        points: [pt],
+      };
+      onAddStudentStrokeRef.current?.(tapStroke);
+    },
+    []
+  );
+
   // Simultaneous Pan + Pinch + Double-Tap Reset gestures (60fps UI thread)
+  // When Stage 22 annotationMode is true, single-finger drag/tap draws world-locked strokes
+  // while 2-finger pinch remains available and single-finger pan/double-tap are disabled.
   const composedGesture = useMemo(() => {
+    const isAnnotating = Boolean(annotationMode);
+
+    const drawGesture = Gesture.Pan()
+      .enabled(isAnnotating)
+      .minDistance(0)
+      .maxPointers(1)
+      .onStart((e) => {
+        runOnJS(handleDrawStart)(
+          e.x,
+          e.y,
+          translateX.value,
+          translateY.value,
+          scale.value
+        );
+      })
+      .onUpdate((e) => {
+        runOnJS(handleDrawUpdate)(
+          e.x,
+          e.y,
+          translateX.value,
+          translateY.value,
+          scale.value
+        );
+      })
+      .onEnd(() => {
+        runOnJS(handleDrawEnd)();
+      })
+      .onFinalize((_e, success) => {
+        runOnJS(handleDrawFinalize)(success);
+      });
+
+    const tapPointGesture = Gesture.Tap()
+      .enabled(isAnnotating)
+      .maxDistance(6)
+      .onEnd((e) => {
+        runOnJS(handleDrawTap)(
+          e.x,
+          e.y,
+          translateX.value,
+          translateY.value,
+          scale.value
+        );
+      });
+
     const panGesture = Gesture.Pan()
+      .enabled(!isAnnotating)
       .minDistance(6)
       .onStart(() => {
         userHasManuallyPanned.value = true;
@@ -5944,6 +6219,7 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
       });
 
     const doubleTapGesture = Gesture.Tap()
+      .enabled(!isAnnotating)
       .numberOfTaps(2)
       .onEnd(() => {
         userHasManuallyPanned.value = false;
@@ -5955,11 +6231,24 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
         savedY.value = 0;
       });
 
+    if (isAnnotating) {
+      return Gesture.Simultaneous(
+        Gesture.Exclusive(drawGesture, tapPointGesture),
+        pinchGesture
+      );
+    }
+
     return Gesture.Simultaneous(
       Gesture.Simultaneous(panGesture, pinchGesture),
       doubleTapGesture
     );
   }, [
+    annotationMode,
+    handleDrawStart,
+    handleDrawUpdate,
+    handleDrawEnd,
+    handleDrawFinalize,
+    handleDrawTap,
     userHasManuallyPanned,
     scale,
     savedScale,
@@ -6244,6 +6533,90 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
     });
   }, [cumulativeLayout.boardWidth, cumulativeLayout.boardHeight]);
 
+  // Stage 22: Live Annotation Context Extraction for context-aware follow-up questions
+  useEffect(() => {
+    if (!onAnnotationContextChange) return;
+    if (!currentStep || !studentStrokes || studentStrokes.length === 0) {
+      onAnnotationContextChange(null);
+      return;
+    }
+
+    if (currentStep.mode === "pdf_overlay") {
+      const speechSnippet = truncateAnnotationSummary(
+        normalizeBlockText(currentStep.speech_ar),
+        140
+      );
+      const blocks: HitTestableBlock[] = currentPdfActions.map((action, idx) => {
+        const rect =
+          action.type === "pdf_highlight"
+            ? mapPdfHighlightRect(action.bbox!, pdfDrawRect)
+            : mapPdfCircleRect(action.bbox!, pdfDrawRect);
+        const actionLabel = normalizeBlockText(action.text);
+        const summaryRaw = actionLabel
+          ? `[Step ${currentStep.step_id} • ${action.type}]: ${actionLabel}${
+              speechSnippet ? ` (${speechSnippet})` : ""
+            }`
+          : `[Step ${currentStep.step_id} • ${action.type}]: ${
+              speechSnippet || "Highlighted PDF region"
+            }`;
+        return {
+          blockId: `pdf-${currentStep.step_id}-${idx}`,
+          stepId: currentStep.step_id,
+          slot: action.type,
+          rect,
+          summary: truncateAnnotationSummary(summaryRaw, 240),
+        };
+      });
+
+      const focus = buildAnnotationFocusContext({
+        mode: "pdf_overlay",
+        strokes: studentStrokes,
+        activeStepId: currentStep.step_id,
+        containerRect: pdfDrawRect,
+        blocks,
+      });
+      onAnnotationContextChange(focus);
+      return;
+    }
+
+    const blocks: HitTestableBlock[] = [];
+    for (const block of wbBlocks) {
+      const rect = cumulativeLayout.blockRects.get(block.blockId);
+      if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+      const { stepId, summary } = summarizeWbBlock(block, safeSteps);
+      blocks.push({
+        blockId: block.blockId,
+        stepId,
+        slot: block.slot,
+        rect,
+        summary,
+      });
+    }
+
+    const focus = buildAnnotationFocusContext({
+      mode: "whiteboard",
+      strokes: studentStrokes,
+      activeStepId: currentStep.step_id,
+      containerRect: {
+        x: 0,
+        y: 0,
+        width: cumulativeLayout.boardWidth,
+        height: cumulativeLayout.boardHeight,
+      },
+      blocks,
+    });
+    onAnnotationContextChange(focus);
+  }, [
+    studentStrokes,
+    currentStep,
+    currentPdfActions,
+    pdfDrawRect,
+    cumulativeLayout,
+    wbBlocks,
+    safeSteps,
+    onAnnotationContextChange,
+  ]);
+
   if (!currentStep) {
     return (
       <View style={styles.emptyContainer}>
@@ -6271,7 +6644,11 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
     return (
       <View style={styles.pdfRoot} onLayout={handleLayout}>
         <GestureDetector gesture={composedGesture}>
-          <Animated.View style={[styles.gestureStage, viewportTransformStyle]}>
+          <View style={styles.gestureStage} collapsable={false}>
+            <Animated.View
+              style={[styles.gestureStage, viewportTransformStyle]}
+              pointerEvents={annotationMode ? "none" : "auto"}
+            >
             {/* Layer 1: Underlying PDF slide locked strictly to pdfDrawRect */}
             {viewportWidth > 0 &&
               (renderPdfLayer ? (
@@ -6382,7 +6759,19 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
                 })}
               </Canvas>
             )}
-          </Animated.View>
+
+            {/* Layer 3: Stage 22 World-Locked Student Pointer & Annotation Layer */}
+            {viewportWidth > 0 && (
+              <StudentAnnotationCanvasOverlay
+                width={viewportWidth}
+                height={viewportHeight}
+                strokes={studentStrokes}
+                activeStroke={activeStroke}
+                showFocusHalo={studentStrokes.length > 0}
+              />
+            )}
+            </Animated.View>
+          </View>
         </GestureDetector>
 
         {/* Floating Reset View Button */}
@@ -6416,7 +6805,11 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
     <PenCursorContext.Provider value={penCursorCtx}>
     <View style={styles.whiteboardRoot} onLayout={handleLayout}>
       <GestureDetector gesture={composedGesture}>
-        <Animated.View style={[styles.gestureStage, viewportTransformStyle]}>
+        <View style={styles.gestureStage} collapsable={false}>
+          <Animated.View
+            style={[styles.gestureStage, viewportTransformStyle]}
+            pointerEvents={annotationMode ? "none" : "auto"}
+          >
           <View
             style={{
               width: boardWidth,
@@ -6655,8 +7048,20 @@ export const SmartBoardCanvas: React.FC<SmartBoardCanvasProps> = ({
                   </View>
                 );
               })}
+
+            {/* Layer 3: Stage 22 World-Locked Student Pointer & Annotation Layer */}
+            {viewportWidth > 0 && (
+              <StudentAnnotationCanvasOverlay
+                width={boardWidth}
+                height={boardHeight}
+                strokes={studentStrokes}
+                activeStroke={activeStroke}
+                showFocusHalo={studentStrokes.length > 0}
+              />
+            )}
           </View>
-        </Animated.View>
+          </Animated.View>
+        </View>
       </GestureDetector>
 
       {/* Floating Reset View Button */}
